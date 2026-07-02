@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // File: contracts/CompanyToken.sol
-// ERC20 company token with transfer-agent entitlement minting and record-date snapshot finalization.
+// ERC20 company token with transfer-agent entitlement minting and record-date checkpoint finalization.
 
 pragma solidity ^0.8.20;
 
@@ -13,6 +13,7 @@ contract CompanyToken is ERC20, Ownable {
 
     bool public recordDateSnapshotCreated;
     uint256 public recordDateSnapshotTimestamp;
+    uint256 public recordDateSnapshotBlock;
     uint256 public totalSnapshotSupply;
 
     mapping(address => bool) public entitlementMinted;
@@ -20,8 +21,7 @@ contract CompanyToken is ERC20, Ownable {
 
     event EntitlementMinted(address indexed wallet, uint256 amount);
     event EntitlementsMassMinted(uint256 holdersProcessed, uint256 amountMinted);
-    event RecordDateFinalized(uint256 holdersProcessed, uint256 amountMinted, uint256 totalSnapshotSupply, uint256 timestamp);
-    event RecordDateSnapshotCreated(uint256 indexed timestamp, uint256 totalSnapshotSupply);
+    event RecordDateSnapshotCreated(uint256 indexed timestamp, uint256 indexed blockNumber, uint256 totalSnapshotSupply);
 
     constructor(
         string memory tokenName,
@@ -46,21 +46,39 @@ contract CompanyToken is ERC20, Ownable {
 
     function createRecordDateSnapshot() external onlyOwner returns (uint256 snapshotSupply) {
         require(!recordDateSnapshotCreated, "Token: record date finalized");
-        snapshotSupply = _createRecordDateSnapshot();
-        emit RecordDateSnapshotCreated(block.timestamp, snapshotSupply);
+        snapshotSupply = _createCurrentBalanceSnapshot(block.timestamp, block.number);
     }
 
-    function finalizeRecordDate()
-        external
-        onlyOwner
-        returns (uint256 holdersProcessed, uint256 amountMinted, uint256 snapshotSupply)
-    {
+    function finalizeRecordDate() external onlyOwner returns (uint256 snapshotSupply) {
         require(!recordDateSnapshotCreated, "Token: record date finalized");
-        (holdersProcessed, amountMinted) = _massMintEntitlements();
-        snapshotSupply = _createRecordDateSnapshot();
-        emit EntitlementsMassMinted(holdersProcessed, amountMinted);
-        emit RecordDateSnapshotCreated(block.timestamp, snapshotSupply);
-        emit RecordDateFinalized(holdersProcessed, amountMinted, snapshotSupply, block.timestamp);
+        snapshotSupply = _createCurrentBalanceSnapshot(block.timestamp, block.number);
+    }
+
+    function createRecordDateCheckpoint(
+        address[] calldata wallets,
+        uint256[] calldata balances,
+        uint256 recordDateTimestamp,
+        uint256 recordDateBlockNumber
+    ) external onlyOwner returns (uint256 snapshotSupply) {
+        require(!recordDateSnapshotCreated, "Token: record date finalized");
+        require(wallets.length == balances.length, "Token: checkpoint length");
+        require(recordDateTimestamp > 0, "Token: record date required");
+        require(recordDateBlockNumber > 0, "Token: record block required");
+        require(recordDateTimestamp <= block.timestamp, "Token: record date pending");
+        require(recordDateBlockNumber <= block.number, "Token: record block pending");
+
+        for (uint256 i = 0; i < wallets.length; i++) {
+            address wallet = wallets[i];
+            require(wallet != address(0), "Token: zero wallet");
+            _snapshotBalances[wallet] = balances[i];
+            snapshotSupply += balances[i];
+        }
+
+        recordDateSnapshotCreated = true;
+        recordDateSnapshotTimestamp = recordDateTimestamp;
+        recordDateSnapshotBlock = recordDateBlockNumber;
+        totalSnapshotSupply = snapshotSupply;
+        emit RecordDateSnapshotCreated(recordDateTimestamp, recordDateBlockNumber, snapshotSupply);
     }
 
     function snapshotBalanceOf(address wallet) external view returns (uint256) {
@@ -78,7 +96,10 @@ contract CompanyToken is ERC20, Ownable {
         }
     }
 
-    function _createRecordDateSnapshot() internal returns (uint256 snapshotSupply) {
+    function _createCurrentBalanceSnapshot(
+        uint256 recordDateTimestamp_,
+        uint256 recordDateBlockNumber
+    ) internal returns (uint256 snapshotSupply) {
         address[] memory holders = accessList.getShareholderWallets();
         for (uint256 i = 0; i < holders.length; i++) {
             address holder = holders[i];
@@ -87,8 +108,10 @@ contract CompanyToken is ERC20, Ownable {
             snapshotSupply += balance;
         }
         recordDateSnapshotCreated = true;
-        recordDateSnapshotTimestamp = block.timestamp;
+        recordDateSnapshotTimestamp = recordDateTimestamp_;
+        recordDateSnapshotBlock = recordDateBlockNumber;
         totalSnapshotSupply = snapshotSupply;
+        emit RecordDateSnapshotCreated(recordDateTimestamp_, recordDateBlockNumber, snapshotSupply);
     }
 
     function _mintEntitlement(address wallet) internal returns (uint256) {

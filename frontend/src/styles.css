@@ -1986,3 +1986,69 @@ p {
     display: none;
   }
 }
+
+/* Multi-event integration: scoped additions only. */
+.voting-events-panel {
+  gap: 18px;
+}
+
+.event-chip-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.event-chip {
+  appearance: none;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.38);
+  color: inherit;
+  border-radius: 18px;
+  padding: 14px;
+  text-align: left;
+  display: grid;
+  gap: 6px;
+  cursor: pointer;
+  transition: border-color 160ms ease, transform 160ms ease, background 160ms ease;
+}
+
+.event-chip:hover,
+.event-chip.active {
+  border-color: rgba(59, 130, 246, 0.72);
+  background: rgba(30, 64, 175, 0.18);
+  transform: translateY(-1px);
+}
+
+.event-chip strong {
+  font-size: 0.95rem;
+}
+
+.event-chip span,
+.event-chip em {
+  color: var(--muted-text);
+  font-size: 0.8rem;
+  font-style: normal;
+}
+
+.contract-proof-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.12);
+  border: 1px solid rgba(96, 165, 250, 0.28);
+  color: #bfdbfe;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.csv-input.compact {
+  min-height: 118px;
+}
+
+.compact-empty {
+  min-height: auto;
+  padding: 20px;
+}

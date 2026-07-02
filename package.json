@@ -1,7 +1,7 @@
 {
   "name": "mini-galaxy-poc-ent",
-  "version": "4.4.0",
-  "description": "Production-style tokenised proxy voting portal with Reown AppKit, protected role workspaces, delegation, robust ballot signature verification, and Broadridge UI polish.",
+  "version": "4.5.0",
+  "description": "Production-style tokenised proxy voting portal with multi-event wallet scheduling, record-date checkpointing, Reown AppKit, role workspaces, delegation, and ballot contract verification links.",
   "private": true,
   "scripts": {
     "chain": "hardhat node",

@@ -2,7 +2,7 @@ const { expect } = require("chai");
 const { ethers } = require("hardhat");
 
 describe("Broadridge Proxy Voting Portal", function () {
-  async function fixture() {
+  async function fixture({ transferBeforeRecordDate = false } = {}) {
     const [owner, holder1, holder2, delegatee, blocked] = await ethers.getSigners();
     const Access = await ethers.getContractFactory("AccessList");
     const access = await Access.deploy(owner.address);
@@ -37,15 +37,25 @@ describe("Broadridge Proxy Voting Portal", function () {
       ["Custodian A", "Custodian B"]
     );
     await access.setBlacklisted(blocked.address, true);
-    await token.finalizeRecordDate();
+    await token.massMintEntitlements();
+    if (transferBeforeRecordDate) {
+      await token.connect(holder1).transfer(holder2.address, ethers.parseEther("10"));
+    }
+    await token.createRecordDateSnapshot();
     return { owner, holder1, holder2, delegatee, blocked, access, token, voting };
   }
 
-  it("mints ERC20 entitlements and snapshots record-date voting power", async function () {
+  it("mints ERC20 entitlements at event creation and snapshots record-date balances", async function () {
     const { holder1, holder2, token } = await fixture();
     expect(await token.balanceOf(holder1.address)).to.equal(ethers.parseEther("60"));
     expect(await token.balanceOf(holder2.address)).to.equal(ethers.parseEther("40"));
     expect(await token.snapshotBalanceOf(holder1.address)).to.equal(ethers.parseEther("60"));
+  });
+
+  it("uses transferred token balances at record date instead of static shares", async function () {
+    const { holder1, holder2, token } = await fixture({ transferBeforeRecordDate: true });
+    expect(await token.snapshotBalanceOf(holder1.address)).to.equal(ethers.parseEther("50"));
+    expect(await token.snapshotBalanceOf(holder2.address)).to.equal(ethers.parseEther("50"));
   });
 
   it("accepts one gasless dynamic ballot weighted by effective voting power", async function () {

@@ -16,6 +16,7 @@ import {
   getConfig,
   getEligibility,
   getParticipation,
+  getWalletEvents,
   getResults,
   importRegister,
   loginRole,
@@ -88,7 +89,7 @@ function truncate(value, max = 42) {
 
 function tokenPromptKey(account, eligibility) {
   if (!account || !eligibility?.tokenAddress) return null;
-  return `br_proxy_token_prompt_v44_${account.toLowerCase()}_${eligibility.tokenAddress.toLowerCase()}`;
+  return `br_proxy_token_prompt_v45_${account.toLowerCase()}_${eligibility.tokenAddress.toLowerCase()}`;
 }
 
 function StatusPill({ children, tone = "neutral" }) {
@@ -131,6 +132,11 @@ function OperationModal({ operation }) {
               <span>Transaction</span>
               <strong>{operation.txHash}</strong>
             </div>
+          )}
+          {operation.contractUrl && (
+            <a className="contract-proof-link" href={operation.contractUrl} target="_blank" rel="noreferrer">
+              View verified voting contract
+            </a>
           )}
         </div>
       </div>
@@ -313,6 +319,7 @@ function EventSummary({ config }) {
         <DataRow label="Issuer" value={config.event.issuerName} />
         <DataRow label="Event code" value={config.event.eventCode} />
         <DataRow label="Token" value={`${config.event.tokenName} (${symbol})`} />
+        <DataRow label="Record date" value={timeLabel(config.event.recordDateTimestamp)} />
         <DataRow label="Record date supply" value={tokenLabel(config.tokenSnapshot?.totalSnapshotSupply, symbol)} />
         <DataRow label="Opens" value={timeLabel(config.voting.startTimestamp)} />
         <DataRow label="Closes" value={timeLabel(config.voting.endTimestamp)} />
@@ -356,7 +363,34 @@ function WalletPanel({ account, eligibility, config, onConnect, onVote, onAddTok
   );
 }
 
-function DelegatePanel({ account, eligibility, config, refresh, walletProvider, setOperation }) {
+
+function VotingEventsPanel({ events = [], activeEventId, onSelect }) {
+  if (!events.length) return null;
+  return (
+    <section className="panel voting-events-panel">
+      <div className="panel-head">
+        <div><div className="section-kicker">Your voting events</div><h2>Scheduled ballots</h2></div>
+        <StatusPill tone="info">{events.length}</StatusPill>
+      </div>
+      <div className="event-chip-row">
+        {events.map((event) => {
+          const active = event.id === activeEventId;
+          const tone = event.resultsAvailable ? "neutral" : event.recordDateSnapshotCreated ? "success" : "info";
+          return (
+            <button type="button" className={`event-chip ${active ? "active" : ""}`} key={event.id} onClick={() => onSelect(event.id)}>
+              <strong>{event.eventTitle}</strong>
+              <span>{event.eventCode}</span>
+              <em>{event.recordDateSnapshotCreated ? "Record date set" : `Record date ${timeLabel(event.recordDateTimestamp)}`}</em>
+              <StatusPill tone={tone}>{event.resultsAvailable ? "Closed" : event.recordDateSnapshotCreated ? "Ready" : "Scheduled"}</StatusPill>
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function DelegatePanel({ account, eligibility, config, refresh, walletProvider, setOperation, eventId }) {
   const [delegatee, setDelegatee] = useState("");
   const symbol = config?.event?.tokenSymbol || eligibility?.tokenSymbol || "";
   const canDelegate = Boolean(
@@ -372,11 +406,11 @@ function DelegatePanel({ account, eligibility, config, refresh, walletProvider, 
     try {
       setOperation({ kicker: "Delegation", title: "Awaiting signature", progress: 35 });
       await ensureHardhatNetwork(walletProvider);
-      const payload = await buildDelegation(account, delegatee);
+      const payload = await buildDelegation(account, delegatee, eventId);
       const signature = await signTypedBallot(account, payload.typedDataForWallet, walletProvider);
       setOperation({ kicker: "Delegation", title: "Recording", progress: 75 });
-      const relay = await relayDelegation(account, delegatee, payload.message, signature);
-      setOperation({ kicker: "Delegation", title: "Delegated", tone: "success", progress: 100, txHash: relay.txHash });
+      const relay = await relayDelegation(account, delegatee, payload.message, signature, eventId);
+      setOperation({ kicker: "Delegation", title: "Delegated", tone: "success", progress: 100, txHash: relay.txHash, contractUrl: relay.votingContractUrl });
       setDelegatee("");
       await refresh();
       window.setTimeout(() => setOperation(null), 1800);
@@ -405,7 +439,7 @@ function DelegatePanel({ account, eligibility, config, refresh, walletProvider, 
   );
 }
 
-function InvestorPortal({ account, eligibility, config, onConnect, refresh, walletProvider, setOperation }) {
+function InvestorPortal({ account, eligibility, config, walletEvents, activeEventId, onSelectEvent, onConnect, refresh, walletProvider, setOperation }) {
   const navigate = useNavigate();
   async function addToken() {
     if (!eligibility?.tokenAddress) return;
@@ -420,13 +454,17 @@ function InvestorPortal({ account, eligibility, config, onConnect, refresh, wall
           <button className="secondary-button" onClick={() => navigate("/results")}>Results</button>
         </div>
       </section>
+      {account && <VotingEventsPanel events={walletEvents || []} activeEventId={activeEventId} onSelect={onSelectEvent} />}
+      {account && config?.events?.length > 0 && !(walletEvents || []).length && (
+        <section className="panel empty-state compact-empty"><div className="empty-icon">—</div><h1>No scheduled voting events for this wallet</h1></section>
+      )}
       {config?.deployed && (
         <div className="split-grid dashboard-grid">
           <EventSummary config={config} />
           <WalletPanel account={account} eligibility={eligibility} config={config} onConnect={onConnect} onVote={() => navigate("/vote")} onAddToken={addToken} refresh={refresh} />
         </div>
       )}
-      {config?.deployed && <DelegatePanel account={account} eligibility={eligibility} config={config} refresh={refresh} walletProvider={walletProvider} setOperation={setOperation} />}
+      {config?.deployed && <DelegatePanel account={account} eligibility={eligibility} config={config} refresh={refresh} walletProvider={walletProvider} setOperation={setOperation} eventId={activeEventId} />}
       {!config?.deployed && <EventSummary config={config} />}
     </div>
   );
@@ -476,7 +514,7 @@ function ProposalBlock({ proposal, choice, onChange, locked }) {
   );
 }
 
-function VotePage({ account, eligibility, config, onConnect, refresh, setOperation, walletProvider }) {
+function VotePage({ account, eligibility, config, eventId, onConnect, refresh, setOperation, walletProvider }) {
   const navigate = useNavigate();
   const proposals = config?.proposals || [];
   const [choices, setChoices] = useState([]);
@@ -501,16 +539,16 @@ function VotePage({ account, eligibility, config, onConnect, refresh, setOperati
       const signerAccount = await activeWalletAccount(walletProvider);
       if (!signerAccount) throw new Error("No active wallet account found. Reconnect your wallet and try again.");
 
-      const ballot = await buildBallot(signerAccount, numericChoices);
+      const ballot = await buildBallot(signerAccount, numericChoices, eventId);
       const signedMessage = {
         ...ballot.message,
         ...ballot.typedDataForWallet.message,
         choicesArray: numericChoices
       };
       const signature = await signTypedBallot(signerAccount, ballot.typedDataForWallet, walletProvider);
-      setOperation({ kicker: "Ballot", title: "Submitting", progress: 80 });
-      const relay = await relayVote(signerAccount, numericChoices, signedMessage, signature);
-      setOperation({ kicker: "Ballot", title: "Submitted", tone: "success", progress: 100, txHash: relay.txHash });
+      setOperation({ kicker: "Ballot", title: "Submitting", progress: 80, contractUrl: ballot.votingContractUrl });
+      const relay = await relayVote(signerAccount, numericChoices, signedMessage, signature, eventId);
+      setOperation({ kicker: "Ballot", title: "Submitted", tone: "success", progress: 100, txHash: relay.txHash, contractUrl: relay.votingContractUrl });
       await refresh();
       window.setTimeout(() => setOperation(null), 1800);
     } catch (error) {
@@ -570,13 +608,13 @@ function ResultGraphic({ proposal, symbol }) {
   );
 }
 
-function ResultsPage({ config }) {
+function ResultsPage({ config, eventId }) {
   const [results, setResults] = useState(null);
   const [error, setError] = useState(null);
   const symbol = config?.event?.tokenSymbol || "";
   const load = useCallback(async () => {
-    try { setError(null); setResults(await getResults()); } catch (loadError) { setError(loadError.message); }
-  }, []);
+    try { setError(null); setResults(await getResults(eventId)); } catch (loadError) { setError(loadError.message); }
+  }, [eventId]);
   useEffect(() => { load(); const id = window.setInterval(load, 5000); return () => window.clearInterval(id); }, [load]);
   if (!config?.deployed) return <EventSummary config={config} />;
   if (error) return <div className="notice danger">{error}</div>;
@@ -594,12 +632,15 @@ function ResultsPage({ config }) {
   );
 }
 
-function EventSetupForm({ config, refresh, setOperation }) {
-  const defaultStart = inputFromUnix(Math.floor(Date.now() / 1000) + 60);
-  const defaultEnd = inputFromUnix(Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60);
-  const [form, setForm] = useState({ issuerName: "", eventTitle: "", eventCode: "", tokenName: "", tokenSymbol: "", votingStart: defaultStart, votingEnd: defaultEnd, quorumBps: "5000" });
+function EventSetupForm({ config, refresh, setOperation, onEventCreated }) {
+  const current = Math.floor(Date.now() / 1000);
+  const defaultRecordDate = inputFromUnix(current + 5 * 60);
+  const defaultStart = inputFromUnix(current + 10 * 60);
+  const defaultEnd = inputFromUnix(current + 7 * 24 * 60 * 60);
+  const [form, setForm] = useState({ issuerName: "", eventTitle: "", eventCode: "", tokenName: "", tokenSymbol: "", recordDate: defaultRecordDate, votingStart: defaultStart, votingEnd: defaultEnd, quorumBps: "5000" });
   const [proposal, setProposal] = useState(EMPTY_PROPOSAL);
   const [proposals, setProposals] = useState([]);
+  const [registerCsv, setRegisterCsv] = useState(DEFAULT_REGISTER_CSV);
 
   function update(key, value) { setForm((current) => ({ ...current, [key]: value })); }
   function updateOption(index, value) { setProposal((current) => ({ ...current, options: current.options.map((option, i) => i === index ? value : option) })); }
@@ -612,8 +653,16 @@ function EventSetupForm({ config, refresh, setOperation }) {
   async function deploy() {
     try {
       setOperation({ kicker: "Deployment", title: "Deploying", progress: 25 });
-      const payload = { ...form, votingStartTimestamp: unixFromInput(form.votingStart), votingEndTimestamp: unixFromInput(form.votingEnd), proposals };
-      await deployContracts("admin", payload);
+      const payload = {
+        ...form,
+        recordDateTimestamp: unixFromInput(form.recordDate),
+        votingStartTimestamp: unixFromInput(form.votingStart),
+        votingEndTimestamp: unixFromInput(form.votingEnd),
+        registerCsv,
+        proposals
+      };
+      const result = await deployContracts("admin", payload);
+      if (result?.eventId) onEventCreated?.(result.eventId);
       setOperation({ kicker: "Deployment", title: "Deployed", tone: "success", progress: 100 });
       await refresh();
       window.setTimeout(() => setOperation(null), 1800);
@@ -632,10 +681,12 @@ function EventSetupForm({ config, refresh, setOperation }) {
         <label className="form-field"><span>Token name</span><input value={form.tokenName} onChange={(e) => update("tokenName", e.target.value)} /></label>
         <label className="form-field"><span>Token symbol</span><input value={form.tokenSymbol} onChange={(e) => update("tokenSymbol", e.target.value.toUpperCase())} /></label>
         <label className="form-field"><span>Quorum bps</span><input value={form.quorumBps} onChange={(e) => update("quorumBps", e.target.value)} /></label>
+        <label className="form-field"><span>Record date</span><input type="datetime-local" value={form.recordDate} onChange={(e) => update("recordDate", e.target.value)} /></label>
         <label className="form-field"><span>Voting opens</span><input type="datetime-local" value={form.votingStart} onChange={(e) => update("votingStart", e.target.value)} /></label>
         <label className="form-field"><span>Voting closes</span><input type="datetime-local" value={form.votingEnd} onChange={(e) => update("votingEnd", e.target.value)} /></label>
       </div>
       <div className="proposal-editor">
+        <label className="form-field"><span>Scheduled wallets CSV</span><textarea className="csv-input compact" value={registerCsv} onChange={(e) => setRegisterCsv(e.target.value)} /></label>
         <label className="form-field"><span>Proposal</span><input value={proposal.question} onChange={(e) => setProposal((current) => ({ ...current, question: e.target.value }))} /></label>
         <div className="portal-form-grid three">
           {proposal.options.map((option, index) => <label className="form-field" key={index}><span>Option {index + 1}</span><input value={option} onChange={(e) => updateOption(index, e.target.value)} /></label>)}
@@ -643,41 +694,41 @@ function EventSetupForm({ config, refresh, setOperation }) {
         <div className="portal-actions"><button className="secondary-button" onClick={() => setProposal((current) => ({ ...current, options: [...current.options, ""] }))}>Add option</button><button className="secondary-button" onClick={addProposal}>Add proposal</button></div>
       </div>
       <div className="portal-table-wrap mini"><table className="portal-table"><thead><tr><th>#</th><th>Proposal</th><th>Options</th><th></th></tr></thead><tbody>{proposals.map((item, index) => <tr key={`${item.question}-${index}`}><td>{index + 1}</td><td>{item.question}</td><td>{item.options.join(" / ")}</td><td><button className="secondary-button small" onClick={() => setProposals((current) => current.filter((_, i) => i !== index))}>Remove</button></td></tr>)}{!proposals.length && <tr><td colSpan="4">No proposals</td></tr>}</tbody></table></div>
-      <div className="portal-actions"><button className="primary-button" disabled={!proposals.length} onClick={deploy}>Deploy event</button></div>
+      <div className="portal-actions"><button className="primary-button" disabled={!proposals.length || !registerCsv.trim()} onClick={deploy}>Deploy event</button></div>
     </section>
   );
 }
 
-function AdminPage({ config, refresh, setOperation }) {
-  return <RoleGate role="admin"><EventSetupForm config={config} refresh={refresh} setOperation={setOperation} /></RoleGate>;
+function AdminPage({ config, refresh, setOperation, onEventCreated }) {
+  return <RoleGate role="admin"><EventSetupForm config={config} refresh={refresh} setOperation={setOperation} onEventCreated={onEventCreated} /></RoleGate>;
 }
 
-function IssuerPage({ config, refresh, setOperation }) {
+function IssuerPage({ config, refresh, setOperation, eventId }) {
   async function closeEvent() {
-    try { setOperation({ kicker: "Issuer", title: "Closing event", progress: 70 }); const r = await endVotingNow("issuer"); setOperation({ kicker: "Issuer", title: "Closed", tone: "success", progress: 100, txHash: r.txHash }); await refresh(); window.setTimeout(() => setOperation(null), 1800); }
+    try { setOperation({ kicker: "Issuer", title: "Closing event", progress: 70 }); const r = await endVotingNow("issuer", eventId); setOperation({ kicker: "Issuer", title: "Closed", tone: "success", progress: 100, txHash: r.txHash, contractUrl: r.votingContractUrl }); await refresh(); window.setTimeout(() => setOperation(null), 1800); }
     catch (error) { setOperation({ kicker: "Issuer", title: "Failed", text: error.message, tone: "danger" }); window.setTimeout(() => setOperation(null), 2600); }
   }
   return <RoleGate role="issuer"><EventSummary config={config} /><section className="admin-actions"><button className="admin-action primary-admin" onClick={closeEvent}><span className="admin-action-icon"><ClockIcon size={18} /></span><strong>Close voting</strong></button></section></RoleGate>;
 }
 
-function TransferAgentPage({ config, refresh, setOperation }) {
+function TransferAgentPage({ config, refresh, setOperation, eventId }) {
   const [csv, setCsv] = useState(DEFAULT_REGISTER_CSV);
   const symbol = config?.event?.tokenSymbol || "";
   async function run(title, action) { try { setOperation({ kicker: "Transfer Agent", title, progress: 65 }); const r = await action(); setOperation({ kicker: "Transfer Agent", title: "Complete", tone: "success", progress: 100, txHash: r.txHash }); await refresh(); window.setTimeout(() => setOperation(null), 1600); } catch (error) { setOperation({ kicker: "Transfer Agent", title: "Failed", text: error.message, tone: "danger" }); window.setTimeout(() => setOperation(null), 3000); } }
-  return <RoleGate role="transferAgent"><div className="page-stack"><section className="panel"><div className="panel-head"><div><div className="section-kicker">Register</div><h2>Shareholder register</h2></div></div><textarea className="csv-input" value={csv} onChange={(e) => setCsv(e.target.value)} /><div className="portal-actions"><button className="primary-button" disabled={!csv.trim() || config?.tokenSnapshot?.created} onClick={() => run("Importing", () => importRegister("transferAgent", csv))}>Import register</button><button className="secondary-button" disabled={!config?.deployed || config?.tokenSnapshot?.created} onClick={() => run("Finalizing", () => createSnapshot("transferAgent"))}>Finalize record date</button><button className="secondary-button" type="button" onClick={() => setCsv(DEFAULT_REGISTER_CSV)}>Reset defaults</button></div></section><RegisterTable rows={config?.shareholderRegister || []} symbol={symbol} /></div></RoleGate>;
+  return <RoleGate role="transferAgent"><div className="page-stack"><section className="panel"><div className="panel-head"><div><div className="section-kicker">Register</div><h2>Shareholder register</h2></div></div><textarea className="csv-input" value={csv} onChange={(e) => setCsv(e.target.value)} /><div className="portal-actions"><button className="primary-button" disabled={!csv.trim() || config?.tokenSnapshot?.created} onClick={() => run("Importing", () => importRegister("transferAgent", csv, eventId))}>Import register</button><button className="secondary-button" disabled={!config?.deployed || config?.tokenSnapshot?.created} onClick={() => run("Finalizing", () => createSnapshot("transferAgent", eventId))}>Finalize record date</button><button className="secondary-button" type="button" onClick={() => setCsv(DEFAULT_REGISTER_CSV)}>Reset defaults</button></div></section><RegisterTable rows={config?.shareholderRegister || []} symbol={symbol} /></div></RoleGate>;
 }
 
-function InspectorPage({ config, setOperation }) {
+function InspectorPage({ config, setOperation, eventId }) {
   const [audit, setAudit] = useState(config);
-  async function refreshAudit() { try { const r = await getAudit("inspector"); setAudit(r.audit); } catch (error) { setOperation({ kicker: "Inspector", title: "Failed", text: error.message, tone: "danger" }); window.setTimeout(() => setOperation(null), 2500); } }
-  async function exportAudit() { try { const r = await exportState("inspector"); const blob = new Blob([JSON.stringify(r.payload, null, 2)], { type: "application/json" }); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = r.fileName; a.click(); URL.revokeObjectURL(url); } catch (error) { setOperation({ kicker: "Inspector", title: "Failed", text: error.message, tone: "danger" }); window.setTimeout(() => setOperation(null), 2500); } }
+  async function refreshAudit() { try { const r = await getAudit("inspector", eventId); setAudit(r.audit); } catch (error) { setOperation({ kicker: "Inspector", title: "Failed", text: error.message, tone: "danger" }); window.setTimeout(() => setOperation(null), 2500); } }
+  async function exportAudit() { try { const r = await exportState("inspector", eventId); const blob = new Blob([JSON.stringify(r.payload, null, 2)], { type: "application/json" }); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = r.fileName; a.click(); URL.revokeObjectURL(url); } catch (error) { setOperation({ kicker: "Inspector", title: "Failed", text: error.message, tone: "danger" }); window.setTimeout(() => setOperation(null), 2500); } }
   const c = audit || config;
   return <RoleGate role="inspector"><section className="panel"><div className="panel-head"><div><div className="section-kicker">Audit</div><h2>Vote integrity</h2></div><div className="portal-actions"><button className="secondary-button" onClick={refreshAudit}>Refresh</button><button className="primary-button" onClick={exportAudit}>Export</button></div></div><div className="data-list four"><DataRow label="Snapshot supply" value={tokenLabel(c?.tokenSnapshot?.totalSnapshotSupply, c?.event?.tokenSymbol)} /><DataRow label="Power cast" value={tokenLabel(c?.voting?.totalVotingPowerCast, c?.event?.tokenSymbol)} /><DataRow label="Ballots" value={c?.voting?.totalBallots || 0} /><DataRow label="Quorum" value={c?.voting?.quorumAchieved ? "Achieved" : "Pending"} /></div></section><RegisterTable rows={c?.shareholderRegister || []} symbol={c?.event?.tokenSymbol} /></RoleGate>;
 }
 
-function SolicitorPage({ config, setOperation }) {
+function SolicitorPage({ config, setOperation, eventId }) {
   const [data, setData] = useState(null);
-  async function refreshParticipation() { try { setData(await getParticipation("solicitor")); } catch (error) { setOperation({ kicker: "Solicitor", title: "Failed", text: error.message, tone: "danger" }); window.setTimeout(() => setOperation(null), 2500); } }
+  async function refreshParticipation() { try { setData(await getParticipation("solicitor", eventId)); } catch (error) { setOperation({ kicker: "Solicitor", title: "Failed", text: error.message, tone: "danger" }); window.setTimeout(() => setOperation(null), 2500); } }
   const pct = data?.participationPct || 0;
   return <RoleGate role="solicitor"><section className="panel"><div className="panel-head"><div><div className="section-kicker">Participation</div><h2>Voting progress</h2></div><button className="primary-button" onClick={refreshParticipation}>Refresh</button></div><div className="bar-track"><div className="bar-fill" style={{ width: `${Math.min(100, pct)}%` }} /></div><div className="data-list four"><DataRow label="Participation" value={percent(pct)} /><DataRow label="Quorum" value={data?.quorumAchieved ? "Achieved" : "Pending"} /><DataRow label="Voted" value={data?.voted || 0} /><DataRow label="Pending" value={data?.pending || 0} /></div></section><RegisterTable rows={data?.rows || config?.shareholderRegister || []} symbol={config?.event?.tokenSymbol} /></RoleGate>;
 }
@@ -696,13 +747,33 @@ export default function App() {
 
   const [config, setConfig] = useState(null);
   const [eligibility, setEligibility] = useState(null);
+  const [walletEvents, setWalletEvents] = useState([]);
+  const [selectedEventId, setSelectedEventId] = useState(null);
   const [operation, setOperation] = useState(null);
+  const activeEventId = selectedEventId || config?.activeEventId || null;
 
-  const refreshConfig = useCallback(async () => {
-    const c = await getConfig();
+  const refreshConfig = useCallback(async (eventId = selectedEventId) => {
+    const c = await getConfig(eventId);
     setConfig(c);
+    if (!eventId && c?.activeEventId) setSelectedEventId(c.activeEventId);
     return c;
-  }, []);
+  }, [selectedEventId]);
+
+  const refreshWalletEvents = useCallback(async (eventId = selectedEventId) => {
+    if (!account) {
+      setWalletEvents([]);
+      return { events: [], eventId };
+    }
+    const response = await getWalletEvents(account);
+    const events = response.events || [];
+    setWalletEvents(events);
+    let nextEventId = eventId;
+    if (events.length && (!nextEventId || !events.some((item) => item.id === nextEventId))) {
+      nextEventId = events[0].id;
+      setSelectedEventId(nextEventId);
+    }
+    return { events, eventId: nextEventId };
+  }, [account, selectedEventId]);
 
   const tokenImportAttemptedRef = useRef(new Set());
 
@@ -718,15 +789,18 @@ export default function App() {
   }, [account, walletProvider]);
 
   const refresh = useCallback(async () => {
-    const c = await refreshConfig();
+    const c = await refreshConfig(activeEventId);
     if (account) {
-      const e = await getEligibility(account);
+      const walletEventState = await refreshWalletEvents(activeEventId);
+      const eventForWallet = walletEventState.eventId || c?.activeEventId || activeEventId;
+      const e = await getEligibility(account, eventForWallet);
       setEligibility(e);
     } else {
+      setWalletEvents([]);
       setEligibility(null);
     }
     return c;
-  }, [account, promptTokenImport, refreshConfig]);
+  }, [account, activeEventId, refreshConfig, refreshWalletEvents]);
 
   async function handleConnect() {
     try {
@@ -792,6 +866,7 @@ export default function App() {
 
   useEffect(() => {
     if (!account) {
+      setWalletEvents([]);
       setEligibility(null);
       return undefined;
     }
@@ -801,7 +876,13 @@ export default function App() {
     async function loadConnectedWallet() {
       try {
         if (walletProvider) await ensureHardhatNetwork(walletProvider);
-        const e = await getEligibility(account);
+        const response = await getWalletEvents(account);
+        const events = response.events || [];
+        if (cancelled) return;
+        setWalletEvents(events);
+        let eventForWallet = selectedEventId || events[0]?.id || config?.activeEventId || null;
+        if (eventForWallet && eventForWallet !== selectedEventId) setSelectedEventId(eventForWallet);
+        const e = await getEligibility(account, eventForWallet);
         if (cancelled) return;
         setEligibility(e);
         if (connectRequestedRef.current) {
@@ -823,7 +904,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [account, walletProvider, config?.latestBlock?.number, navigate, promptTokenImport]);
+  }, [account, walletProvider, selectedEventId, config?.activeEventId, config?.latestBlock?.number, navigate, promptTokenImport]);
 
   async function handleDisconnect() {
     try {
@@ -832,8 +913,15 @@ export default function App() {
       // Reown may already be disconnected; clear local view state either way.
     }
     setProviderAccount(null);
+    setWalletEvents([]);
     setEligibility(null);
     connectRequestedRef.current = false;
+    navigate("/");
+  }
+
+  function handleSelectEvent(eventId) {
+    setSelectedEventId(eventId);
+    setEligibility(null);
     navigate("/");
   }
 
@@ -841,15 +929,15 @@ export default function App() {
     <Shell config={config} account={account} eligibility={eligibility} onConnect={handleConnect} onDisconnect={handleDisconnect}>
       <OperationModal operation={operation} />
       <Routes>
-        <Route path="/" element={<InvestorPortal account={account} eligibility={eligibility} config={config} onConnect={handleConnect} refresh={refresh} walletProvider={walletProvider} setOperation={setOperation} />} />
-        <Route path="/investor" element={<InvestorPortal account={account} eligibility={eligibility} config={config} onConnect={handleConnect} refresh={refresh} walletProvider={walletProvider} setOperation={setOperation} />} />
-        <Route path="/vote" element={<VotePage account={account} eligibility={eligibility} config={config} onConnect={handleConnect} refresh={refresh} setOperation={setOperation} walletProvider={walletProvider} />} />
-        <Route path="/results" element={<ResultsPage config={config} />} />
-        <Route path="/admin" element={<AdminPage config={config} refresh={refresh} setOperation={setOperation} />} />
-        <Route path="/issuer" element={<IssuerPage config={config} refresh={refresh} setOperation={setOperation} />} />
-        <Route path="/transfer-agent" element={<TransferAgentPage config={config} refresh={refresh} setOperation={setOperation} />} />
-        <Route path="/inspector" element={<InspectorPage config={config} setOperation={setOperation} />} />
-        <Route path="/proxy-solicitor" element={<SolicitorPage config={config} setOperation={setOperation} />} />
+        <Route path="/" element={<InvestorPortal account={account} eligibility={eligibility} config={config} walletEvents={walletEvents} activeEventId={activeEventId} onSelectEvent={handleSelectEvent} onConnect={handleConnect} refresh={refresh} walletProvider={walletProvider} setOperation={setOperation} />} />
+        <Route path="/investor" element={<InvestorPortal account={account} eligibility={eligibility} config={config} walletEvents={walletEvents} activeEventId={activeEventId} onSelectEvent={handleSelectEvent} onConnect={handleConnect} refresh={refresh} walletProvider={walletProvider} setOperation={setOperation} />} />
+        <Route path="/vote" element={<VotePage account={account} eligibility={eligibility} config={config} eventId={activeEventId} onConnect={handleConnect} refresh={refresh} setOperation={setOperation} walletProvider={walletProvider} />} />
+        <Route path="/results" element={<ResultsPage config={config} eventId={activeEventId} />} />
+        <Route path="/admin" element={<AdminPage config={config} refresh={refresh} setOperation={setOperation} onEventCreated={setSelectedEventId} />} />
+        <Route path="/issuer" element={<IssuerPage config={config} refresh={refresh} setOperation={setOperation} eventId={activeEventId} />} />
+        <Route path="/transfer-agent" element={<TransferAgentPage config={config} refresh={refresh} setOperation={setOperation} eventId={activeEventId} />} />
+        <Route path="/inspector" element={<InspectorPage config={config} setOperation={setOperation} eventId={activeEventId} />} />
+        <Route path="/proxy-solicitor" element={<SolicitorPage config={config} setOperation={setOperation} eventId={activeEventId} />} />
       </Routes>
     </Shell>
   );

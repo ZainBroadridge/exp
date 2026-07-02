@@ -51,8 +51,9 @@ async function main() {
     rows.map((r) => r.beneficialOwner),
     rows.map((r) => r.custodian)
   )).wait();
-  await (await token.finalizeRecordDate()).wait();
-  console.log(`Seeded ${rows.length} shareholder records and finalized record date.`);
+  await (await token.massMintEntitlements()).wait();
+  await (await token.createRecordDateSnapshot()).wait();
+  console.log(`Seeded ${rows.length} shareholder records, minted entitlements, and finalized record date.`);
 }
 
 main().catch((error) => {

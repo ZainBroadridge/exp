@@ -28,7 +28,9 @@ vite.config.ts.timestamp-*
 exports/*.json
 deployments/*.json
 relayer/deployment.json
+relayer/events.json
 frontend/src/contracts/proxyDeployment.json
+frontend/src/contracts/votingEvents.json
 
 # Keep placeholder folders
 !deployments/.gitkeep

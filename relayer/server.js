@@ -1,5 +1,5 @@
 // File: relayer/server.js
-// Production-style local relayer/API for GUI deployment, role workspaces, register management, gasless voting, and audit export.
+// Relayer/API for role workspaces, multi-event scheduling, record-date checkpoints, gasless voting, and audit export.
 
 require("dotenv").config();
 
@@ -10,12 +10,16 @@ const fs = require("fs");
 const path = require("path");
 const { exec } = require("child_process");
 const { ethers } = require("ethers");
+const { DEFAULT_SHAREHOLDER_REGISTRY } = require("../shared/constants");
 const { getNetworkProfile } = require("../shared/networkConfig");
 
 const ROOT = path.resolve(__dirname, "..");
 const FRONT_DEPLOY = path.join(ROOT, "frontend", "src", "contracts", "proxyDeployment.json");
+const FRONT_EVENTS_DEPLOY = path.join(ROOT, "frontend", "src", "contracts", "votingEvents.json");
 const RELAY_DEPLOY = path.join(__dirname, "deployment.json");
+const RELAY_EVENTS_DEPLOY = path.join(__dirname, "events.json");
 const EXPORT_DEPLOY = path.join(ROOT, "exports", "deployment.json");
+const EXPORT_EVENTS_DEPLOY = path.join(ROOT, "exports", "events.json");
 const ACCESS_ART = path.join(ROOT, "artifacts", "contracts", "AccessList.sol", "AccessList.json");
 const TOKEN_ART = path.join(ROOT, "artifacts", "contracts", "CompanyToken.sol", "CompanyToken.json");
 const VOTING_ART = path.join(ROOT, "artifacts", "contracts", "ProxyVoting.sol", "ProxyVoting.json");
@@ -26,16 +30,19 @@ const network = getNetworkProfile();
 const provider = new ethers.JsonRpcProvider(network.rpcUrl);
 const relayerKey = process.env.RELAYER_PRIVATE_KEY;
 if (!relayerKey) {
-  console.error("RELAYER_PRIVATE_KEY missing. Copy .env.example to .env.");
+  console.error("RELAYER_PRIVATE_KEY missing. Configure Render/Vercel env vars or copy .env.example to .env.");
   process.exit(1);
 }
 const wallet = new ethers.Wallet(relayerKey, provider);
 const deployNetworkName = resolveDeployNetwork();
 let registryDeploymentCache = null;
+let txQueue = Promise.resolve();
+let deploying = false;
+let checkpointRunning = false;
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: "8mb" }));
+app.use(express.json({ limit: "10mb" }));
 
 const passwords = {
   admin: process.env.ADMIN_PASSWORD || "broadridge-admin",
@@ -45,11 +52,13 @@ const passwords = {
   solicitor: process.env.SOLICITOR_PASSWORD || "broadridge-solicitor"
 };
 const sessionSecret = process.env.SESSION_SECRET || "local-demo-secret-change-me";
-let txQueue = Promise.resolve();
-let deploying = false;
 
 function now() {
   return Math.floor(Date.now() / 1000);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function resolveDeployNetwork() {
@@ -58,6 +67,7 @@ function resolveDeployNetwork() {
   if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new Error(`Unsafe Hardhat network name: ${value}`);
   return value;
 }
+
 function _healthRequiredEnv(name) {
   const value = process.env[name];
   if (!value) throw new Error(`${name} is missing`);
@@ -71,67 +81,15 @@ function _normalizePrivateKey(key) {
 
 async function _healthRpc(method, params = []) {
   const rpcUrl = _healthRequiredEnv("RPC_URL");
-
   const response = await fetch(rpcUrl, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method,
-      params
-    })
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
   });
-
   const data = await response.json();
-
-  if (data.error) {
-    throw new Error(data.error.message || "RPC request failed");
-  }
-
+  if (data.error) throw new Error(data.error.message || "RPC request failed");
   return data.result;
 }
-
-async function healthHandler(req, res) {
-  try {
-    const { ethers } = require("ethers");
-
-    const relayerPrivateKey = _normalizePrivateKey(
-      _healthRequiredEnv("RELAYER_PRIVATE_KEY")
-    );
-
-    const relayer = new ethers.Wallet(relayerPrivateKey);
-
-    const chainIdHex = await _healthRpc("eth_chainId");
-    const blockNumberHex = await _healthRpc("eth_blockNumber");
-
-    const chainId = parseInt(chainIdHex, 16);
-    const block = parseInt(blockNumberHex, 16);
-
-    res.json({
-      ok: true,
-      relayer: relayer.address,
-      network: {
-        name: process.env.NETWORK_NAME || "Polygon Amoy",
-        chainId
-      },
-      deployNetworkName: process.env.HARDHAT_DEPLOY_NETWORK || "polygonAmoy",
-      deploymentRegistry: process.env.DEPLOYMENT_REGISTRY_ADDRESS || null,
-      block
-    });
-  } catch (error) {
-    res.status(500).json({
-      ok: false,
-      error: error.message
-    });
-  }
-}
-
-app.get("/api/health", healthHandler);
-app.get("/health", healthHandler);
-app.get("/", healthHandler);
 
 function readJson(file, fallback = null) {
   try {
@@ -147,40 +105,139 @@ function writeJson(file, data) {
 }
 
 function artifact(file) {
-  if (!fs.existsSync(file)) throw new Error(`Missing artifact ${path.relative(ROOT, file)}. Compile or deploy first.`);
+  if (!fs.existsSync(file)) throw new Error(`Missing artifact ${path.relative(ROOT, file)}. Run npm run compile first.`);
   return readJson(file);
 }
 
 function baseDeployment() {
-  return {
-    deployed: false,
-    network,
-    contracts: {},
-    event: null
+  return { deployed: false, network, contracts: {}, event: null };
+}
+
+function safeIdPart(value) {
+  return String(value || "event").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "event";
+}
+
+function deploymentId(deployment) {
+  if (!deployment) return null;
+  if (deployment.id) return String(deployment.id);
+  const eventCode = deployment.event?.eventCode || deployment.event?.eventTitle || "event";
+  const voting = deployment.contracts?.voting || "00000000";
+  return `${safeIdPart(eventCode)}-${String(voting).slice(2, 10).toLowerCase()}`;
+}
+
+function normalizeDeployment(deployment) {
+  if (!deployment || !deployment.deployed || !deployment.contracts?.voting) return null;
+  const normalized = {
+    ...deployment,
+    id: deploymentId(deployment),
+    deployed: true,
+    network: deployment.network || network,
+    event: deployment.event || {}
   };
+  if (!normalized.event.recordDateTimestamp) normalized.event.recordDateTimestamp = normalized.event.votingStartTimestamp || now();
+  return normalized;
 }
 
-function loadDeploymentFromEnv() {
-  if (!process.env.DEPLOYMENT_JSON) return null;
-  try {
-    return JSON.parse(process.env.DEPLOYMENT_JSON);
-  } catch (error) {
-    console.warn("DEPLOYMENT_JSON is not valid JSON:", error.message);
-    return null;
+function deploymentListFromValue(value) {
+  if (!value) return [];
+  const raw = Array.isArray(value) ? value : Array.isArray(value.events) ? value.events : value.deployed ? [value] : [];
+  return raw.map(normalizeDeployment).filter(Boolean);
+}
+
+function loadDeploymentsFromEnv() {
+  const out = [];
+  for (const name of ["DEPLOYMENTS_JSON", "VOTING_EVENTS_JSON"]) {
+    if (!process.env[name]) continue;
+    try {
+      out.push(...deploymentListFromValue(JSON.parse(process.env[name])));
+    } catch (error) {
+      console.warn(`${name} is not valid JSON:`, error.message);
+    }
   }
+  if (process.env.DEPLOYMENT_JSON) {
+    try {
+      out.push(...deploymentListFromValue(JSON.parse(process.env.DEPLOYMENT_JSON)));
+    } catch (error) {
+      console.warn("DEPLOYMENT_JSON is not valid JSON:", error.message);
+    }
+  }
+  return dedupeDeployments(out);
 }
 
-function loadDeployment() {
-  const envDeployment = loadDeploymentFromEnv();
-  if (registryDeploymentCache) return registryDeploymentCache;
-  if (process.env.DEPLOYMENT_REGISTRY_ADDRESS) return envDeployment || baseDeployment();
-  return envDeployment || readJson(RELAY_DEPLOY, null) || readJson(FRONT_DEPLOY, null) || baseDeployment();
+function loadDeploymentsFromFiles() {
+  for (const file of [RELAY_EVENTS_DEPLOY, FRONT_EVENTS_DEPLOY, EXPORT_EVENTS_DEPLOY]) {
+    const parsed = readJson(file, null);
+    const list = deploymentListFromValue(parsed);
+    if (list.length) return list;
+  }
+  for (const file of [RELAY_DEPLOY, FRONT_DEPLOY, EXPORT_DEPLOY]) {
+    const list = deploymentListFromValue(readJson(file, null));
+    if (list.length) return list;
+  }
+  return [];
 }
 
-function saveDeployment(deployment) {
-  writeJson(RELAY_DEPLOY, deployment);
-  writeJson(FRONT_DEPLOY, deployment);
-  writeJson(EXPORT_DEPLOY, deployment);
+function dedupeDeployments(list) {
+  const map = new Map();
+  for (const item of list.map(normalizeDeployment).filter(Boolean)) map.set(item.id, item);
+  return [...map.values()].sort((a, b) => new Date(a.deployedAt || 0) - new Date(b.deployedAt || 0));
+}
+
+function loadDeployments() {
+  const env = loadDeploymentsFromEnv();
+  if (env.length) return env;
+  const files = loadDeploymentsFromFiles();
+  if (files.length) return files;
+  return registryDeploymentCache ? [registryDeploymentCache] : [];
+}
+
+function saveDeployments(deployments) {
+  const events = dedupeDeployments(deployments);
+  writeJson(RELAY_EVENTS_DEPLOY, { events });
+  writeJson(FRONT_EVENTS_DEPLOY, { events });
+  writeJson(EXPORT_EVENTS_DEPLOY, { events });
+  const latest = events[events.length - 1] || baseDeployment();
+  writeJson(RELAY_DEPLOY, latest);
+  writeJson(FRONT_DEPLOY, latest);
+  writeJson(EXPORT_DEPLOY, latest);
+  return events;
+}
+
+function upsertDeployment(deployment) {
+  const normalized = normalizeDeployment(deployment);
+  const events = loadDeployments().filter((item) => item.id !== normalized.id);
+  events.push(normalized);
+  saveDeployments(events);
+  return normalized;
+}
+
+function updateDeployment(eventId, patch) {
+  const events = loadDeployments();
+  const index = events.findIndex((item) => item.id === eventId);
+  if (index < 0) return null;
+  const next = { ...events[index], ...patch };
+  events[index] = normalizeDeployment(next);
+  saveDeployments(events);
+  return events[index];
+}
+
+function selectDeployment(eventId = null) {
+  const events = loadDeployments();
+  if (!events.length) return null;
+  if (eventId) {
+    const needle = String(eventId).toLowerCase();
+    const found = events.find((item) =>
+      [item.id, item.event?.eventCode, item.contracts?.voting].filter(Boolean).some((value) => String(value).toLowerCase() === needle)
+    );
+    if (found) return found;
+  }
+  const current = now();
+  const open = [...events].reverse().find((item) => {
+    const start = Number(item.event?.votingStartTimestamp || 0);
+    const end = Number(item.event?.votingEndTimestamp || 0);
+    return start <= current && current < end;
+  });
+  return open || events[events.length - 1];
 }
 
 function getRegistryAddress() {
@@ -202,15 +259,15 @@ function registryRecordToDeployment(record) {
   const voting = ethers.getAddress(record.voting);
   if ([accessList, zynToken, voting].includes(ZERO_ADDRESS)) return null;
   const updatedAt = Number(record.updatedAt || 0n);
-  return {
+  return normalizeDeployment({
     deployed: true,
     deployedAt: updatedAt ? new Date(updatedAt * 1000).toISOString() : new Date().toISOString(),
     deployer: ethers.getAddress(record.deployer),
     network: { ...network, chainId: Number(record.chainId || network.chainId) },
     source: "deployment-registry",
     contracts: { accessList, zynToken, voting },
-    event: null
-  };
+    event: { eventCode: `registry-${voting.slice(2, 10)}`, eventTitle: "Registry voting event", recordDateTimestamp: 0 }
+  });
 }
 
 async function loadDeploymentFromRegistry() {
@@ -222,7 +279,7 @@ async function loadDeploymentFromRegistry() {
     if (deployment) registryDeploymentCache = deployment;
     return deployment;
   } catch (error) {
-    console.warn("Could not load deployment from registry:", error.shortMessage || error.message);
+    console.warn("Could not load deployment from registry:", formatError(error));
     return null;
   }
 }
@@ -244,25 +301,14 @@ async function persistDeploymentToRegistry(deployment) {
 }
 
 async function persistDeployment(deployment) {
-  const registryReceipt = await persistDeploymentToRegistry(deployment);
-  const enriched = registryReceipt
-    ? { ...deployment, persistence: { deploymentRegistry: registryReceipt } }
-    : deployment;
-  if (registryReceipt) registryDeploymentCache = { ...enriched, source: "deployment-registry" };
-  saveDeployment(enriched);
-  return enriched;
-}
-
-async function codeExists(value) {
-  return Boolean(value && ethers.isAddress(value) && (await provider.getCode(value)) !== "0x");
-}
-
-async function validateDeployment(deployment = loadDeployment()) {
-  if (!deployment?.deployed) return { ok: false, reason: "No voting event deployed." };
-  for (const address of [deployment.contracts.accessList, deployment.contracts.zynToken, deployment.contracts.voting]) {
-    if (!(await codeExists(address))) return { ok: false, reason: `Stale deployment address: ${address}` };
+  let registryReceipt = null;
+  try {
+    registryReceipt = await persistDeploymentToRegistry(deployment);
+  } catch (error) {
+    console.warn("Deployment registry persistence skipped:", formatError(error));
   }
-  return { ok: true };
+  const enriched = registryReceipt ? { ...deployment, persistence: { deploymentRegistry: registryReceipt } } : deployment;
+  return upsertDeployment(enriched);
 }
 
 function units(value) {
@@ -287,6 +333,11 @@ function cleanEnv(input) {
     if (value !== undefined && value !== null) output[key] = String(value);
   }
   return output;
+}
+
+function formatError(error) {
+  const message = error?.shortMessage || error?.reason || error?.error?.message || error?.message || String(error);
+  return message.replace(/^execution reverted: /i, "").replace(/\s+/g, " ").trim();
 }
 
 function runCommand(command, env = process.env) {
@@ -314,8 +365,54 @@ function normalizeProposal(proposal) {
   return { question, options };
 }
 
+function normalizeRegisterRow(row, index) {
+  const walletAddress = toAddress(row.wallet);
+  const shareText = String(row.shares || row.recordedShares || "").trim();
+  if (!shareText || Number(shareText) <= 0) throw new Error(`Scheduled wallet ${walletAddress} must have positive shares.`);
+  return {
+    wallet: walletAddress,
+    shares: shareText,
+    label: String(row.label || `Holder ${index + 1}`),
+    beneficialOwner: String(row.beneficialOwner || ""),
+    custodian: String(row.custodian || "")
+  };
+}
+
+function parseCsv(text) {
+  const lines = String(text || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length < 2) throw new Error("CSV requires header and rows.");
+  const headers = lines[0].split(",").map((header) => header.trim().toLowerCase());
+  const idx = (name) => headers.indexOf(name.toLowerCase());
+  if (idx("wallet") < 0 || idx("shares") < 0) throw new Error("CSV requires Wallet and Shares columns.");
+
+  return lines.slice(1).map((line, index) => {
+    const cols = line.split(",").map((cell) => cell.trim());
+    return normalizeRegisterRow({
+      wallet: cols[idx("wallet")],
+      shares: cols[idx("shares")],
+      label: idx("label") >= 0 ? cols[idx("label")] || `Holder ${index + 1}` : `Holder ${index + 1}`,
+      beneficialOwner: idx("beneficialowner") >= 0 ? cols[idx("beneficialowner")] || "" : "",
+      custodian: idx("custodian") >= 0 ? cols[idx("custodian")] || "" : ""
+    }, index);
+  });
+}
+
+function defaultRegisterRows() {
+  return DEFAULT_SHAREHOLDER_REGISTRY.map(normalizeRegisterRow);
+}
+
+function registerRowsFromBody(body) {
+  if (Array.isArray(body.shareholderRegister) && body.shareholderRegister.length) {
+    return body.shareholderRegister.map(normalizeRegisterRow);
+  }
+  if (body.registerCsv || body.csvText) return parseCsv(body.registerCsv || body.csvText);
+  return defaultRegisterRows();
+}
+
 function validateEventBody(body) {
-  const start = Number(body.votingStartTimestamp || now() + 60);
+  const current = now();
+  const recordDate = Number(body.recordDateTimestamp || current + 300);
+  const start = Number(body.votingStartTimestamp || recordDate + 300);
   const end = Number(body.votingEndTimestamp || start + 7 * 24 * 60 * 60);
   const event = {
     issuerName: String(body.issuerName || "").trim(),
@@ -323,10 +420,12 @@ function validateEventBody(body) {
     eventCode: String(body.eventCode || "").trim(),
     tokenName: String(body.tokenName || "").trim(),
     tokenSymbol: String(body.tokenSymbol || "").trim().toUpperCase(),
+    recordDateTimestamp: recordDate,
     votingStartTimestamp: start,
     votingEndTimestamp: end,
     quorumBps: Number(body.quorumBps || 5000),
-    proposals: (body.proposals || []).map(normalizeProposal)
+    proposals: (body.proposals || []).map(normalizeProposal),
+    shareholderRegister: registerRowsFromBody(body || {})
   };
   for (const [key, label] of [
     ["issuerName", "Issuer name"],
@@ -337,9 +436,12 @@ function validateEventBody(body) {
   ]) {
     if (!event[key]) throw new Error(`${label} is required.`);
   }
+  if (event.recordDateTimestamp < current - 60) throw new Error("Record date must be now or in the future.");
+  if (event.votingStartTimestamp < event.recordDateTimestamp) throw new Error("Voting start must be on or after the record date.");
   if (event.votingEndTimestamp <= event.votingStartTimestamp) throw new Error("Voting end must be after voting start.");
   if (event.quorumBps < 0 || event.quorumBps > 10000) throw new Error("Quorum must be between 0 and 10000 bps.");
   if (!event.proposals.length) throw new Error("At least one proposal is required.");
+  if (!event.shareholderRegister.length) throw new Error("At least one scheduled wallet is required.");
   return event;
 }
 
@@ -350,7 +452,7 @@ async function runGuiDeploy(body) {
     ...process.env,
     EVENT_CONFIG_JSON: JSON.stringify(event)
   });
-  const deployment = readJson(RELAY_DEPLOY, null) || readJson(FRONT_DEPLOY, null) || loadDeployment();
+  const deployment = normalizeDeployment(readJson(RELAY_DEPLOY, null) || readJson(FRONT_DEPLOY, null));
   const validation = await validateDeployment(deployment);
   if (!validation.ok) throw new Error(validation.reason);
   return await persistDeployment(deployment);
@@ -395,18 +497,46 @@ async function enqueue(work) {
   return run;
 }
 
-async function sendTx(contract, method, args = []) {
+async function sendTx(contract, method, args = [], overrides = {}) {
   return enqueue(async () => {
-    const tx = await contract[method](...args, { gasLimit: 8_000_000 });
+    const gasLimit = overrides.gasLimit || 8_000_000;
+    const txOverrides = { ...overrides, gasLimit };
+    delete txOverrides.retryNonce;
+
+    async function submit() {
+      const nonce = await provider.getTransactionCount(wallet.address, "pending");
+      return contract[method](...args, { ...txOverrides, nonce });
+    }
+
+    let tx;
+    try {
+      tx = await submit();
+    } catch (error) {
+      if (!/nonce|replacement fee/i.test(formatError(error))) throw error;
+      await sleep(1200);
+      tx = await submit();
+    }
     const receipt = await tx.wait();
     return { txHash: receipt.hash, blockNumber: receipt.blockNumber };
   });
 }
 
-async function getContracts(strict = true) {
-  let deployment = loadDeployment();
+async function codeExists(value) {
+  return Boolean(value && ethers.isAddress(value) && (await provider.getCode(value)) !== "0x");
+}
+
+async function validateDeployment(deployment) {
+  if (!deployment?.deployed) return { ok: false, reason: "No voting event deployed." };
+  for (const address of [deployment.contracts?.accessList, deployment.contracts?.zynToken, deployment.contracts?.voting]) {
+    if (!(await codeExists(address))) return { ok: false, reason: `Stale deployment address: ${address}` };
+  }
+  return { ok: true };
+}
+
+async function getContracts(strict = true, eventId = null) {
+  let deployment = selectDeployment(eventId);
   let validation = await validateDeployment(deployment);
-  if (!validation.ok && process.env.DEPLOYMENT_REGISTRY_ADDRESS) {
+  if (!validation.ok && process.env.DEPLOYMENT_REGISTRY_ADDRESS && !eventId) {
     const registryDeployment = await loadDeploymentFromRegistry();
     if (registryDeployment) {
       deployment = registryDeployment;
@@ -438,6 +568,82 @@ async function getProposals(voting, includeResults = false) {
   return proposals;
 }
 
+function explorerAddressUrl(address, suffix = "") {
+  const base = network.blockExplorerUrl || "";
+  if (!base || !address) return null;
+  return `${base.replace(/\/$/, "")}/address/${address}${suffix}`;
+}
+
+function eventExplorer(deployment) {
+  const votingUrl = deployment.verification?.voting?.url || explorerAddressUrl(deployment.contracts?.voting, "#code");
+  return {
+    votingContract: deployment.contracts?.voting,
+    votingContractUrl: votingUrl,
+    verificationStatus: deployment.verification?.voting?.status || (votingUrl ? "link-ready" : "unavailable")
+  };
+}
+
+async function eventSummary(deployment, voter = null) {
+  const contracts = await getContracts(false, deployment.id);
+  if (!contracts.deployed) return null;
+  const { access, token, voting } = contracts;
+  const [tokenName, tokenSymbol, snapshotCreated, snapshotTimestamp, snapshotBlock, start, end, issuerName, eventTitle, eventCode] = await Promise.all([
+    token.name(),
+    token.symbol(),
+    token.recordDateSnapshotCreated(),
+    token.recordDateSnapshotTimestamp(),
+    token.recordDateSnapshotBlock().catch(() => 0n),
+    voting.votingStartTimestamp(),
+    voting.votingEndTimestamp(),
+    voting.issuerName(),
+    voting.eventTitle(),
+    voting.eventCode()
+  ]);
+  let scheduled = false;
+  let status = "view-only";
+  if (voter) {
+    const record = await access.getShareholderRecord(voter);
+    scheduled = Boolean(record.whitelisted && !record.blacklisted);
+    status = record.blacklisted ? "blocked" : scheduled ? "scheduled" : "not-scheduled";
+  }
+  return {
+    id: deployment.id,
+    deployedAt: deployment.deployedAt,
+    issuerName,
+    eventTitle,
+    eventCode,
+    tokenName,
+    tokenSymbol,
+    recordDateTimestamp: Number(deployment.event?.recordDateTimestamp || snapshotTimestamp || start),
+    votingStartTimestamp: Number(start),
+    votingEndTimestamp: Number(end),
+    recordDateSnapshotCreated: Boolean(snapshotCreated),
+    recordDateSnapshotTimestamp: Number(snapshotTimestamp || 0),
+    recordDateSnapshotBlock: Number(snapshotBlock || 0),
+    resultsAvailable: now() >= Number(end),
+    scheduled,
+    status,
+    contracts: deployment.contracts,
+    ...eventExplorer(deployment)
+  };
+}
+
+async function getEventSummaries(voter = null, onlyScheduled = false) {
+  const normalizedVoter = voter ? toAddress(voter) : null;
+  const out = [];
+  for (const deployment of loadDeployments()) {
+    try {
+      const summary = await eventSummary(deployment, normalizedVoter);
+      if (!summary) continue;
+      if (onlyScheduled && !summary.scheduled) continue;
+      out.push(summary);
+    } catch (error) {
+      console.warn(`Skipping event ${deployment.id}:`, formatError(error));
+    }
+  }
+  return out.sort((a, b) => Number(a.votingStartTimestamp) - Number(b.votingStartTimestamp));
+}
+
 async function getRegisterRows(access, token, voting) {
   const wallets = await access.getShareholderWallets();
   const rows = [];
@@ -465,7 +671,7 @@ async function getRegisterRows(access, token, voting) {
       delegatedPower: display(delegatedPower),
       effectiveVotingPower: display(effectivePower),
       delegateTo: delegateTo === ZERO_ADDRESS ? null : delegateTo,
-      hasTokenEntitlement: balance > 0n,
+      hasTokenEntitlement: record.whitelisted && !record.blacklisted,
       hasSnapshotVotingPower: snapshotBalance > 0n,
       hasVoted
     });
@@ -473,15 +679,103 @@ async function getRegisterRows(access, token, voting) {
   return rows;
 }
 
-async function getConfig() {
-  const deployment = loadDeployment();
-  const contracts = await getContracts(false);
+async function blockAtOrBefore(timestamp) {
+  const latest = await provider.getBlock("latest");
+  if (!latest || Number(latest.timestamp) < Number(timestamp)) return null;
+  let low = 0;
+  let high = latest.number;
+  while (low < high) {
+    const mid = Math.floor((low + high + 1) / 2);
+    const block = await provider.getBlock(mid);
+    if (Number(block.timestamp) <= Number(timestamp)) low = mid;
+    else high = mid - 1;
+  }
+  return provider.getBlock(low);
+}
+
+async function checkpointBalancesFromLogs(access, token, deployment, recordBlockNumber) {
+  const wallets = await access.getShareholderWallets();
+  const tracked = new Map(wallets.map((item) => [ethers.getAddress(item).toLowerCase(), 0n]));
+  const fromBlock = Number(deployment.blocks?.tokenDeployed || 0);
+  const logs = await token.queryFilter(token.filters.Transfer(), fromBlock, recordBlockNumber);
+  for (const log of logs) {
+    const parsed = token.interface.parseLog(log);
+    const from = ethers.getAddress(parsed.args.from).toLowerCase();
+    const to = ethers.getAddress(parsed.args.to).toLowerCase();
+    const value = BigInt(parsed.args.value);
+    if (tracked.has(from)) tracked.set(from, tracked.get(from) - value);
+    if (tracked.has(to)) tracked.set(to, tracked.get(to) + value);
+  }
+  const balances = wallets.map((item) => {
+    const value = tracked.get(ethers.getAddress(item).toLowerCase()) || 0n;
+    return value < 0n ? 0n : value;
+  });
+  return { wallets, balances };
+}
+
+async function createRecordDateCheckpoint(deployment, reason = "manual") {
+  const { access, token } = await getContracts(true, deployment.id);
+  if (await token.recordDateSnapshotCreated()) return { ok: true, skipped: true, reason: "Record date already finalized." };
+  const recordDateTimestamp = Number(deployment.event?.recordDateTimestamp || deployment.event?.votingStartTimestamp || now());
+  if (now() < recordDateTimestamp) throw new Error(`Record date has not arrived. Scheduled for ${new Date(recordDateTimestamp * 1000).toLocaleString()}.`);
+  const recordBlock = await blockAtOrBefore(recordDateTimestamp);
+  if (!recordBlock) throw new Error("Record-date block is not available yet.");
+  const { wallets, balances } = await checkpointBalancesFromLogs(access, token, deployment, recordBlock.number);
+  if (!wallets.length) throw new Error("No scheduled wallets found for this event.");
+  const gasLimit = Math.min(12_000_000, Math.max(900_000, 260_000 + wallets.length * 120_000));
+  const receipt = await sendTx(token, "createRecordDateCheckpoint", [wallets, balances, recordDateTimestamp, recordBlock.number], { gasLimit });
+  const checkpoint = {
+    reason,
+    createdAt: new Date().toISOString(),
+    txHash: receipt.txHash,
+    blockNumber: receipt.blockNumber,
+    recordDateTimestamp,
+    recordDateBlock: recordBlock.number,
+    holdersProcessed: wallets.length,
+    totalSnapshotSupply: display(balances.reduce((sum, value) => sum + value, 0n))
+  };
+  updateDeployment(deployment.id, { checkpoint });
+  return { ok: true, ...receipt, checkpoint };
+}
+
+async function finalizeDueRecordDates({ swallow = true } = {}) {
+  if (checkpointRunning) return [];
+  checkpointRunning = true;
+  const results = [];
+  try {
+    for (const deployment of loadDeployments()) {
+      const recordDate = Number(deployment.event?.recordDateTimestamp || 0);
+      if (!recordDate || recordDate > now()) continue;
+      try {
+        const contracts = await getContracts(false, deployment.id);
+        if (!contracts.deployed || (await contracts.token.recordDateSnapshotCreated())) continue;
+        results.push({ eventId: deployment.id, ...(await createRecordDateCheckpoint(deployment, "auto-indexer")) });
+      } catch (error) {
+        const message = formatError(error);
+        results.push({ eventId: deployment.id, ok: false, error: message });
+        if (!swallow) throw new Error(message);
+        console.warn(`Checkpoint failed for ${deployment.id}:`, message);
+      }
+    }
+    return results;
+  } finally {
+    checkpointRunning = false;
+  }
+}
+
+async function getConfig(eventId = null) {
+  await finalizeDueRecordDates({ swallow: true });
+  const selected = selectDeployment(eventId);
+  const contracts = await getContracts(false, selected?.id || eventId);
+  const events = await getEventSummaries();
   if (!contracts.deployed) {
     return {
       deployed: false,
       reason: contracts.reason,
       network,
       latestBlock: { number: await provider.getBlockNumber() },
+      activeEventId: null,
+      events,
       contracts: {},
       event: null,
       token: null,
@@ -492,7 +786,7 @@ async function getConfig() {
     };
   }
 
-  const { access, token, voting } = contracts;
+  const { deployment, access, token, voting } = contracts;
   const [
     latestBlock,
     tokenName,
@@ -500,6 +794,7 @@ async function getConfig() {
     totalSupply,
     snapshotCreated,
     snapshotTimestamp,
+    snapshotBlock,
     totalSnapshotSupply,
     start,
     end,
@@ -517,6 +812,7 @@ async function getConfig() {
     token.totalSupply(),
     token.recordDateSnapshotCreated(),
     token.recordDateSnapshotTimestamp(),
+    token.recordDateSnapshotBlock().catch(() => 0n),
     token.totalSnapshotSupply(),
     voting.votingStartTimestamp(),
     voting.votingEndTimestamp(),
@@ -531,16 +827,30 @@ async function getConfig() {
   const resultsAvailable = now() >= Number(end);
   return {
     deployed: true,
+    id: deployment.id,
+    activeEventId: deployment.id,
     deployedAt: deployment.deployedAt,
     network: deployment.network || network,
     latestBlock: { number: latestBlock },
+    events,
     contracts: deployment.contracts,
-    event: { issuerName, eventTitle, eventCode, tokenName, tokenSymbol },
-    token: { name: tokenName, symbol: tokenSymbol, totalSupply: display(totalSupply) },
+    explorer: eventExplorer(deployment),
+    event: {
+      id: deployment.id,
+      issuerName,
+      eventTitle,
+      eventCode,
+      tokenName,
+      tokenSymbol,
+      recordDateTimestamp: Number(deployment.event?.recordDateTimestamp || snapshotTimestamp || start)
+    },
+    token: { name: tokenName, symbol: tokenSymbol, totalSupply: display(totalSupply), address: deployment.contracts.zynToken },
     tokenSnapshot: {
       created: snapshotCreated,
       createdAt: Number(snapshotTimestamp),
-      totalSnapshotSupply: display(totalSnapshotSupply)
+      recordDateBlock: Number(snapshotBlock || 0),
+      totalSnapshotSupply: display(totalSnapshotSupply),
+      checkpoint: deployment.checkpoint || null
     },
     voting: {
       startTimestamp: Number(start),
@@ -556,12 +866,14 @@ async function getConfig() {
   };
 }
 
-async function getEligibility(value) {
+async function getEligibility(value, eventId = null) {
+  await finalizeDueRecordDates({ swallow: true });
   const voter = toAddress(value);
-  const contracts = await getContracts(false);
+  const contracts = await getContracts(false, eventId);
   if (!contracts.deployed) {
     return {
       address: voter,
+      eventId: null,
       deployed: false,
       eligible: false,
       accessMode: "view-only",
@@ -586,14 +898,19 @@ async function getEligibility(value) {
   ]);
 
   const current = now();
+  const recordDateTimestamp = Number(deployment.event?.recordDateTimestamp || start);
   const votingOpen = current >= Number(start) && current < Number(end);
   const delegatedOut = delegateTo !== ZERO_ADDRESS;
+  const scheduled = Boolean(record.exists && record.whitelisted && !record.blacklisted);
   let accessMode = "view-only";
   let viewOnlyReason = "View-only";
 
   if (record.blacklisted) {
     accessMode = "blocked";
     viewOnlyReason = "Blocked";
+  } else if (!scheduled) {
+    accessMode = "not-scheduled";
+    viewOnlyReason = "No scheduled event for this wallet";
   } else if (hasVoted) {
     accessMode = "submitted";
     viewOnlyReason = "Submitted";
@@ -601,9 +918,10 @@ async function getEligibility(value) {
     accessMode = "delegated";
     viewOnlyReason = "Delegated";
   } else if (!snapshotCreated) {
-    viewOnlyReason = balance > 0n ? "Record date pending" : "View-only";
+    accessMode = "scheduled";
+    viewOnlyReason = current < recordDateTimestamp ? "Record date pending" : "Record date checkpoint pending";
   } else if (effectivePower === 0n) {
-    viewOnlyReason = "View-only";
+    viewOnlyReason = "No record-date voting power";
   } else if (!votingOpen) {
     viewOnlyReason = current < Number(start) ? "Pending" : "Closed";
   } else {
@@ -613,10 +931,12 @@ async function getEligibility(value) {
 
   return {
     address: voter,
+    eventId: deployment.id,
     deployed: true,
     exists: record.exists,
     whitelisted: record.whitelisted,
     blacklisted: record.blacklisted,
+    scheduled,
     recordedShares: display(record.shares),
     label: record.label,
     beneficialOwner: record.beneficialOwner,
@@ -627,8 +947,9 @@ async function getEligibility(value) {
     effectiveVotingPower: display(effectivePower),
     delegateTo: delegatedOut ? delegateTo : null,
     hasDelegated: delegatedOut,
-    hasTokenEntitlement: balance > 0n,
+    hasTokenEntitlement: scheduled,
     snapshotCreated,
+    recordDateTimestamp,
     hasSnapshotVotingPower: snapshotBalance > 0n,
     hasVoted,
     nonce: Number(nonce),
@@ -639,27 +960,9 @@ async function getEligibility(value) {
     tokenAddress: deployment.contracts.zynToken,
     tokenSymbol: symbol,
     tokenName: name,
-    decimals: 18
+    decimals: 18,
+    ...eventExplorer(deployment)
   };
-}
-
-function parseCsv(text) {
-  const lines = String(text || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  if (lines.length < 2) throw new Error("CSV requires header and rows.");
-  const headers = lines[0].split(",").map((header) => header.trim().toLowerCase());
-  const idx = (name) => headers.indexOf(name.toLowerCase());
-  if (idx("wallet") < 0 || idx("shares") < 0) throw new Error("CSV requires Wallet and Shares columns.");
-
-  return lines.slice(1).map((line, index) => {
-    const cols = line.split(",").map((cell) => cell.trim());
-    return {
-      wallet: toAddress(cols[idx("wallet")]),
-      shares: cols[idx("shares")],
-      label: idx("label") >= 0 ? cols[idx("label")] || `Holder ${index + 1}` : `Holder ${index + 1}`,
-      beneficialOwner: idx("beneficialowner") >= 0 ? cols[idx("beneficialowner")] || "" : "",
-      custodian: idx("custodian") >= 0 ? cols[idx("custodian")] || "" : ""
-    };
-  });
 }
 
 function normalizeChoices(choices) {
@@ -730,9 +1033,33 @@ async function typedDomain(deployment) {
   };
 }
 
-app.get("/api/health", async (_req, res) => {
-  res.json({ ok: true, relayer: wallet.address, network, deployNetworkName, deploymentRegistry: getRegistryAddress(), block: await provider.getBlockNumber() });
-});
+function queryEventId(req) {
+  return req.query?.eventId || req.body?.eventId || null;
+}
+
+async function healthHandler(_req, res) {
+  try {
+    const relayerPrivateKey = _normalizePrivateKey(_healthRequiredEnv("RELAYER_PRIVATE_KEY"));
+    const relayer = new ethers.Wallet(relayerPrivateKey);
+    const chainIdHex = await _healthRpc("eth_chainId");
+    const blockNumberHex = await _healthRpc("eth_blockNumber");
+    res.json({
+      ok: true,
+      relayer: relayer.address,
+      network: { name: process.env.NETWORK_NAME || network.name, chainId: parseInt(chainIdHex, 16) },
+      deployNetworkName,
+      deploymentRegistry: getRegistryAddress(),
+      events: loadDeployments().length,
+      block: parseInt(blockNumberHex, 16)
+    });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: formatError(error) });
+  }
+}
+
+app.get("/api/health", healthHandler);
+app.get("/health", healthHandler);
+app.get("/", healthHandler);
 
 app.post("/api/auth/login", (req, res) => {
   const role = String(req.body?.role || "");
@@ -744,19 +1071,27 @@ app.post("/api/auth/login", (req, res) => {
   res.json({ role, token: makeToken(role) });
 });
 
-app.get("/api/config", async (_req, res) => {
+app.get("/api/config", async (req, res) => {
   try {
-    res.json(await getConfig());
+    res.json(await getConfig(queryEventId(req)));
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: formatError(error) });
+  }
+});
+
+app.get("/api/wallet-events/:address", async (req, res) => {
+  try {
+    res.json({ events: await getEventSummaries(req.params.address, true) });
+  } catch (error) {
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
 app.get("/api/eligibility/:address", async (req, res) => {
   try {
-    res.json(await getEligibility(req.params.address));
+    res.json(await getEligibility(req.params.address, queryEventId(req)));
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
@@ -768,10 +1103,10 @@ app.post("/api/admin/deploy", requireRole("admin"), async (req, res) => {
   deploying = true;
   try {
     const deployment = await runGuiDeploy(req.body || {});
-    res.json({ ok: true, deployment });
+    res.json({ ok: true, deployment, eventId: deployment.id });
   } catch (error) {
-    console.error("GUI deployment failed:", error);
-    res.status(500).json({ error: error.message || "Deployment failed." });
+    console.error("GUI deployment failed:", formatError(error));
+    res.status(500).json({ error: formatError(error) || "Deployment failed." });
   } finally {
     deploying = false;
   }
@@ -779,7 +1114,9 @@ app.post("/api/admin/deploy", requireRole("admin"), async (req, res) => {
 
 app.post("/api/transfer-agent/import-register", requireRole(["admin", "transferAgent"]), async (req, res) => {
   try {
-    const { access } = await getContracts();
+    const { deployment, access, token } = await getContracts(true, queryEventId(req));
+    const recordDate = Number(deployment.event?.recordDateTimestamp || 0);
+    if (recordDate && now() >= recordDate) throw new Error("Register changes are locked after the record date.");
     const rows = parseCsv(req.body?.csvText);
     const receipt = await sendTx(access, "setShareholders", [
       rows.map((row) => row.wallet),
@@ -787,49 +1124,54 @@ app.post("/api/transfer-agent/import-register", requireRole(["admin", "transferA
       rows.map((row) => row.label),
       rows.map((row) => row.beneficialOwner),
       rows.map((row) => row.custodian)
-    ]);
-    res.json({ ok: true, imported: rows.length, ...receipt });
+    ], { gasLimit: 5_500_000 });
+    let mintReceipt = null;
+    if (!(await token.recordDateSnapshotCreated())) {
+      mintReceipt = await sendTx(token, "massMintEntitlements", [], { gasLimit: 5_500_000 });
+    }
+    res.json({ ok: true, imported: rows.length, ...receipt, mintTxHash: mintReceipt?.txHash || null });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
-app.get("/api/transfer-agent/register", requireRole(["admin", "transferAgent", "inspector", "issuer", "solicitor"]), async (_req, res) => {
+app.get("/api/transfer-agent/register", requireRole(["admin", "transferAgent", "inspector", "issuer", "solicitor"]), async (req, res) => {
   try {
-    const { access, token, voting } = await getContracts();
+    const { access, token, voting } = await getContracts(true, queryEventId(req));
     res.json({ rows: await getRegisterRows(access, token, voting) });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
-app.post("/api/admin/finalize-record-date", requireRole(["admin", "transferAgent"]), async (_req, res) => {
+app.post("/api/admin/finalize-record-date", requireRole(["admin", "transferAgent"]), async (req, res) => {
   try {
-    const { token } = await getContracts();
-    res.json({ ok: true, ...(await sendTx(token, "finalizeRecordDate")) });
+    const deployment = selectDeployment(queryEventId(req));
+    if (!deployment) throw new Error("No voting event deployed.");
+    res.json(await createRecordDateCheckpoint(deployment, "manual"));
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
-app.post("/api/admin/snapshot", requireRole(["admin", "transferAgent"]), async (_req, res) => {
+app.post("/api/admin/snapshot", requireRole(["admin", "transferAgent"]), async (req, res) => {
   try {
-    const { token } = await getContracts();
-    res.json({ ok: true, ...(await sendTx(token, "finalizeRecordDate")) });
+    const deployment = selectDeployment(queryEventId(req));
+    if (!deployment) throw new Error("No voting event deployed.");
+    res.json(await createRecordDateCheckpoint(deployment, "manual"));
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
-app.post("/api/admin/end-now", requireRole(["admin", "issuer"]), async (_req, res) => {
+app.post("/api/admin/end-now", requireRole(["admin", "issuer"]), async (req, res) => {
   try {
-    const { voting } = await getContracts();
-    res.json({ ok: true, ...(await sendTx(voting, "endVotingNow")) });
+    const { deployment, voting } = await getContracts(true, queryEventId(req));
+    res.json({ ok: true, eventId: deployment.id, ...eventExplorer(deployment), ...(await sendTx(voting, "endVotingNow")) });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
-
 
 app.post("/api/build-delegation", async (req, res) => {
   try {
@@ -837,7 +1179,7 @@ app.post("/api/build-delegation", async (req, res) => {
     const delegatee = toAddress(req.body?.delegatee);
     if (delegator === delegatee) throw new Error("Delegate wallet must be different.");
 
-    const { deployment, token, voting } = await getContracts();
+    const { deployment, token, voting } = await getContracts(true, queryEventId(req));
     const [snapshotCreated, snapshotBalance, hasVoted, delegateTo, delegateeVoted, nonce] = await Promise.all([
       token.recordDateSnapshotCreated(),
       token.snapshotBalanceOf(delegator),
@@ -853,24 +1195,14 @@ app.post("/api/build-delegation", async (req, res) => {
     if (delegateeVoted) throw new Error("Delegate wallet has already voted.");
 
     const deadline = now() + 900;
-    const message = {
-      delegator,
-      delegatee,
-      votingId: "1",
-      nonce: nonce.toString(),
-      deadline: String(deadline)
-    };
+    const message = { delegator, delegatee, votingId: "1", nonce: nonce.toString(), deadline: String(deadline) };
     res.json({
+      eventId: deployment.id,
       message,
-      typedDataForWallet: {
-        domain: await typedDomain(deployment),
-        types: delegationTypes,
-        primaryType: "Delegation",
-        message
-      }
+      typedDataForWallet: { domain: await typedDomain(deployment), types: delegationTypes, primaryType: "Delegation", message }
     });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
@@ -878,24 +1210,15 @@ app.post("/api/relay-delegation", async (req, res) => {
   try {
     const delegator = toAddress(req.body?.delegator);
     const delegatee = toAddress(req.body?.delegatee);
-    const { deployment, voting } = await getContracts();
+    const { deployment, voting } = await getContracts(true, queryEventId(req));
     const message = req.body?.message;
     const signature = req.body?.signature;
-    if (toAddress(message?.delegator) !== delegator || toAddress(message?.delegatee) !== delegatee) {
-      throw new Error("Delegation does not match signed message.");
-    }
-    const typed = {
-      domain: await typedDomain(deployment),
-      types: delegationTypes,
-      primaryType: "Delegation",
-      message
-    };
-    if (toAddress(ethers.verifyTypedData(typed.domain, typed.types, typed.message, signature)) !== delegator) {
-      throw new Error("Signature does not match delegator.");
-    }
-    res.json({ ok: true, ...(await sendTx(voting, "delegateBySig", [delegator, delegatee, BigInt(message.deadline), signature])) });
+    if (toAddress(message?.delegator) !== delegator || toAddress(message?.delegatee) !== delegatee) throw new Error("Delegation does not match signed message.");
+    const typed = { domain: await typedDomain(deployment), types: delegationTypes, primaryType: "Delegation", message };
+    if (toAddress(ethers.verifyTypedData(typed.domain, typed.types, typed.message, signature)) !== delegator) throw new Error("Signature does not match delegator.");
+    res.json({ ok: true, eventId: deployment.id, ...eventExplorer(deployment), ...(await sendTx(voting, "delegateBySig", [delegator, delegatee, BigInt(message.deadline), signature])) });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
@@ -903,8 +1226,8 @@ app.post("/api/build-ballot", async (req, res) => {
   try {
     const voter = toAddress(req.body?.voter);
     const choices = normalizeChoices(req.body?.choices);
-    const { deployment, voting } = await getContracts();
-    const elig = await getEligibility(voter);
+    const { deployment, voting } = await getContracts(true, queryEventId(req));
+    const elig = await getEligibility(voter, deployment.id);
     if (!elig.eligible) throw new Error(elig.viewOnlyReason);
     if (choices.length !== Number(await voting.proposalCount())) throw new Error("Choice count mismatch.");
 
@@ -920,16 +1243,13 @@ app.post("/api/build-ballot", async (req, res) => {
       deadline: String(deadline)
     };
     res.json({
+      eventId: deployment.id,
+      ...eventExplorer(deployment),
       message,
-      typedDataForWallet: {
-        domain: await typedDomain(deployment),
-        types: ballotTypes,
-        primaryType: "Ballot",
-        message: walletBallotMessage(message)
-      }
+      typedDataForWallet: { domain: await typedDomain(deployment), types: ballotTypes, primaryType: "Ballot", message: walletBallotMessage(message) }
     });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
@@ -937,7 +1257,7 @@ app.post("/api/relay-vote", async (req, res) => {
   try {
     const voter = toAddress(req.body?.voter);
     const choices = normalizeChoices(req.body?.choices);
-    const { deployment, voting } = await getContracts();
+    const { deployment, voting } = await getContracts(true, queryEventId(req));
     const message = req.body?.message || {};
     const signature = req.body?.signature;
     if (toAddress(message?.voter) !== voter) throw new Error("Ballot voter does not match signed message.");
@@ -952,69 +1272,56 @@ app.post("/api/relay-vote", async (req, res) => {
     const expectedChoicesHash = choicesHash(choices);
     const packedChoices = packChoices(choices);
     if (String(message?.choices) !== expectedChoicesText) throw new Error("Choices do not match signed ballot.");
-    if (String(message?.choicesHash || "").toLowerCase() !== expectedChoicesHash.toLowerCase()) {
-      throw new Error("Choices hash does not match signed ballot.");
-    }
+    if (String(message?.choicesHash || "").toLowerCase() !== expectedChoicesHash.toLowerCase()) throw new Error("Choices hash does not match signed ballot.");
 
-    const typed = {
-      domain: await typedDomain(deployment),
-      types: ballotTypes,
-      primaryType: "Ballot",
-      message: walletBallotMessage(message)
-    };
+    const typed = { domain: await typedDomain(deployment), types: ballotTypes, primaryType: "Ballot", message: walletBallotMessage(message) };
     const recovered = toAddress(ethers.verifyTypedData(typed.domain, typed.types, typed.message, signature));
-    if (recovered !== voter) {
-      throw new Error(`Signature does not match voter. Signed by ${recovered}, expected ${voter}.`);
-    }
+    if (recovered !== voter) throw new Error(`Signature does not match voter. Signed by ${recovered}, expected ${voter}.`);
     try {
       res.json({
         ok: true,
-        ...(await sendTx(voting, "submitVoteBySig", [
-          voter,
-          packedChoices,
-          message.choices,
-          message.choicesHash,
-          BigInt(message.deadline),
-          signature
-        ]))
+        eventId: deployment.id,
+        ...eventExplorer(deployment),
+        ...(await sendTx(voting, "submitVoteBySig", [voter, packedChoices, message.choices, message.choicesHash, BigInt(message.deadline), signature]))
       });
     } catch (contractError) {
-      throw new Error(contractError.shortMessage || contractError.reason || contractError.message || "Ballot rejected by voting contract.");
+      throw new Error(formatError(contractError) || "Ballot rejected by voting contract.");
     }
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
-app.get("/api/results", async (_req, res) => {
+app.get("/api/results", async (req, res) => {
   try {
-    const { voting } = await getContracts();
+    const { deployment, voting } = await getContracts(true, queryEventId(req));
     const end = Number(await voting.votingEndTimestamp());
     if (now() < end) {
-      res.json({ available: false, secondsRemaining: end - now(), proposals: [] });
+      res.json({ available: false, eventId: deployment.id, secondsRemaining: end - now(), proposals: [] });
       return;
     }
-    res.json({ available: true, proposals: await getProposals(voting, true) });
+    res.json({ available: true, eventId: deployment.id, proposals: await getProposals(voting, true) });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
-app.get("/api/inspector/audit", requireRole(["admin", "inspector"]), async (_req, res) => {
+app.get("/api/inspector/audit", requireRole(["admin", "inspector"]), async (req, res) => {
   try {
-    res.json({ audit: await getConfig() });
+    res.json({ audit: await getConfig(queryEventId(req)) });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
-app.get("/api/solicitor/participation", requireRole(["admin", "solicitor", "issuer"]), async (_req, res) => {
+app.get("/api/solicitor/participation", requireRole(["admin", "solicitor", "issuer"]), async (req, res) => {
   try {
-    const config = await getConfig();
+    const config = await getConfig(queryEventId(req));
     const supply = Number(config.tokenSnapshot?.totalSnapshotSupply || 0);
     const cast = Number(config.voting?.totalVotingPowerCast || 0);
     const rows = config.shareholderRegister || [];
     res.json({
+      eventId: config.activeEventId,
       participationPct: supply ? (cast / supply) * 100 : 0,
       quorumBps: config.voting?.quorumBps || 0,
       quorumAchieved: Boolean(config.voting?.quorumAchieved),
@@ -1023,37 +1330,39 @@ app.get("/api/solicitor/participation", requireRole(["admin", "solicitor", "issu
       rows
     });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
-app.get("/api/export-state", requireRole(["admin", "issuer", "inspector"]), async (_req, res) => {
+app.get("/api/export-state", requireRole(["admin", "issuer", "inspector"]), async (req, res) => {
   try {
-    const payload = await getConfig();
-    const fileName = `proxy-vote-audit-${Date.now()}.json`;
+    const payload = await getConfig(queryEventId(req));
+    const fileName = `proxy-vote-audit-${payload.activeEventId || "event"}-${Date.now()}.json`;
     writeJson(path.join(ROOT, "exports", fileName), payload);
     res.json({ fileName, payload });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(400).json({ error: formatError(error) });
   }
 });
 
 const port = Number(process.env.PORT || process.env.RELAYER_PORT || 4000);
 
 async function start() {
-  if (process.env.DEPLOYMENT_REGISTRY_ADDRESS) {
-    await loadDeploymentFromRegistry();
-  }
+  if (process.env.DEPLOYMENT_REGISTRY_ADDRESS) await loadDeploymentFromRegistry();
+  await finalizeDueRecordDates({ swallow: true });
+  const interval = setInterval(() => finalizeDueRecordDates({ swallow: true }).catch((error) => console.warn("Checkpoint indexer error:", formatError(error))), 60_000);
+  interval.unref?.();
   app.listen(port, () => {
     console.log(`Broadridge proxy voting API running on port ${port}`);
     console.log(`Network: ${network.name} (${network.chainId})`);
     console.log(`Hardhat deploy network: ${deployNetworkName}`);
     console.log(`Relayer wallet: ${wallet.address}`);
+    console.log(`Voting events: ${loadDeployments().length}`);
     if (process.env.DEPLOYMENT_REGISTRY_ADDRESS) console.log(`Deployment registry: ${getRegistryAddress()}`);
   });
 }
 
 start().catch((error) => {
-  console.error("API failed to start:", error);
+  console.error("API failed to start:", formatError(error));
   process.exit(1);
 });

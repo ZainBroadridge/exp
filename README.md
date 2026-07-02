@@ -1,3 +1,79 @@
+# Broadridge Proxy Voting Portal - Multi-Event Build
+
+This build keeps the existing portal flow and adds a thin multi-event integration layer:
+
+- Admin can create multiple voting events whose windows may be simultaneous, separate, or overlapping.
+- Each event deploys its own simple `AccessList`, `CompanyToken`, and `ProxyVoting` contract set.
+- Scheduled wallets are loaded from CSV at event creation, and ERC20 entitlement tokens are minted immediately.
+- Wallets can transfer tokens normally in MetaMask before the record date.
+- At the configured record date, the relayer checkpoint indexer reconstructs token balances from ERC20 `Transfer` logs at the record-date block and writes the snapshot to `CompanyToken.createRecordDateCheckpoint(...)`.
+- Voters only see events for which their connected wallet is scheduled.
+- After ballot signing/submission, the modal shows the voting contract Polygonscan/Amoy Polygonscan code link.
+
+## Local commands
+
+```bash
+cp .env.example .env
+npm install
+npm run compile
+npm run test
+npm run chain
+```
+
+In a second terminal:
+
+```bash
+npm run relayer
+```
+
+In a third terminal:
+
+```bash
+npm run frontend
+```
+
+Open the portal, unlock **Admin**, create a voting event, keep or replace the scheduled-wallet CSV, set a future record date, and deploy. The token is minted immediately to scheduled wallets. The wallet can use **Add token** after sign-in or after selecting an event.
+
+## Polygon Amoy / Render / Vercel
+
+Set these Render variables at minimum:
+
+```bash
+NETWORK_NAME="Polygon Amoy"
+CHAIN_ID=80002
+CURRENCY_SYMBOL=POL
+BLOCK_EXPLORER_URL=https://amoy.polygonscan.com
+RPC_URL=<your Polygon Amoy RPC URL>
+POLYGON_AMOY_RPC_URL=<your Polygon Amoy RPC URL>
+HARDHAT_DEPLOY_NETWORK=polygonAmoy
+DEPLOYER_PRIVATE_KEY=<funded deployer private key>
+RELAYER_PRIVATE_KEY=<funded relayer private key>
+POLYGONSCAN_API_KEY=<polygonscan api key, optional but recommended>
+SESSION_SECRET=<long random string>
+ADMIN_PASSWORD=<admin password>
+ISSUER_PASSWORD=<issuer password>
+TRANSFER_AGENT_PASSWORD=<transfer agent password>
+INSPECTOR_PASSWORD=<inspector password>
+SOLICITOR_PASSWORD=<solicitor password>
+```
+
+Set these Vercel variables:
+
+```bash
+VITE_RELAYER_URL=<your Render service URL>
+VITE_CHAIN_ID=80002
+VITE_CHAIN_ID_HEX=0x13882
+VITE_CHAIN_NAME="Polygon Amoy"
+VITE_RPC_URL=<your Polygon Amoy RPC URL>
+VITE_NATIVE_CURRENCY_NAME=POL
+VITE_NATIVE_CURRENCY_SYMBOL=POL
+VITE_BLOCK_EXPLORER_URL=https://amoy.polygonscan.com
+```
+
+For Render free instances, event deployment JSON is written to `relayer/events.json` and `exports/events.json` at runtime. To make event lists survive a redeploy/restart without the optional registry, copy the JSON from `exports/events.json` into Render's `DEPLOYMENTS_JSON` environment variable.
+
+---
+
 # Broadridge Proxy Voting Portal
 
 A production-style proof of concept for tokenised proxy voting, record-date entitlement snapshots, wallet-based investor participation, gasless ballot relaying, delegation, weighted results, operational role workspaces, and Polygon Amoy testnet deployment.

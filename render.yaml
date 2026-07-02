@@ -28,6 +28,10 @@ services:
         sync: false
       - key: DEPLOYMENT_REGISTRY_ADDRESS
         sync: false
+      - key: POLYGONSCAN_API_KEY
+        sync: false
+      - key: DEPLOYMENTS_JSON
+        sync: false
       - key: SESSION_SECRET
         sync: false
       - key: ADMIN_PASSWORD
