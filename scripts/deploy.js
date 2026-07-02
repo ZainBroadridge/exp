@@ -7,6 +7,7 @@ const hre = require("hardhat");
 const { ethers } = hre;
 const { DEFAULT_QUORUM_BPS, DEFAULT_VOTING_DURATION_SECONDS, DEFAULT_SHAREHOLDER_REGISTRY } = require("../shared/constants");
 const { getNetworkProfile } = require("../shared/networkConfig");
+const { createNonceManager } = require("./nonceManager");
 
 function requireText(value, name) {
   const text = String(value || "").trim();
@@ -76,6 +77,22 @@ function writeJson(file, data) {
   fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n");
 }
 
+function normalizePrivateKey(value) {
+  const trimmed = String(value || "").trim();
+  if (!trimmed) return null;
+  return trimmed.startsWith("0x") ? trimmed : `0x${trimmed}`;
+}
+
+async function getDeploySigner() {
+  const network = await ethers.provider.getNetwork();
+  const privateKey = normalizePrivateKey(process.env.DEPLOYER_PRIVATE_KEY);
+  if (Number(network.chainId) === 31337 || !privateKey) {
+    const [signer] = await ethers.getSigners();
+    return signer;
+  }
+  return new ethers.Wallet(privateKey, ethers.provider);
+}
+
 function contractUrl(address) {
   const profile = getNetworkProfile();
   return profile.blockExplorerUrl ? `${profile.blockExplorerUrl.replace(/\/$/, "")}/address/${address}#code` : null;
@@ -84,6 +101,12 @@ function contractUrl(address) {
 async function waitReceipt(contract) {
   const deploymentTx = contract.deploymentTransaction();
   return deploymentTx ? deploymentTx.wait() : null;
+}
+
+async function waitTx(label, tx) {
+  const receipt = await tx.wait();
+  if (!receipt || receipt.status === 0) throw new Error(`${label} failed on-chain.`);
+  return receipt;
 }
 
 async function verifyContract(label, address, constructorArguments) {
@@ -104,57 +127,75 @@ async function verifyContract(label, address, constructorArguments) {
 }
 
 async function main() {
-  const [deployer] = await ethers.getSigners();
+  const deployer = await getDeploySigner();
+  const deployerAddress = await deployer.getAddress();
+  const nonceManager = createNonceManager(ethers, deployer);
+  const startingNonce = await nonceManager.refresh();
   const event = parseEventConfig();
 
-  const AccessList = await ethers.getContractFactory("AccessList");
-  const accessList = await AccessList.deploy(deployer.address, { gasLimit: 4_500_000 });
+  console.log(`Deploying event ${event.eventCode} from ${deployerAddress}`);
+  console.log(`Starting deployment nonce ${startingNonce}`);
+
+  const AccessList = await ethers.getContractFactory("AccessList", deployer);
+  const accessList = await nonceManager.submit("AccessList deployment", (nonce) =>
+    AccessList.deploy(deployerAddress, { gasLimit: 4_500_000, nonce })
+  );
   await accessList.waitForDeployment();
   const accessReceipt = await waitReceipt(accessList);
+  const accessListAddress = await accessList.getAddress();
 
   const wallets = event.shareholderRegister.map((row) => row.wallet);
   const shares = event.shareholderRegister.map((row) => ethers.parseEther(String(row.shares)));
   const labels = event.shareholderRegister.map((row) => row.label);
   const beneficialOwners = event.shareholderRegister.map((row) => row.beneficialOwner);
   const custodians = event.shareholderRegister.map((row) => row.custodian);
-  await (await accessList.setShareholders(wallets, shares, labels, beneficialOwners, custodians, { gasLimit: 5_500_000 })).wait();
+  await waitTx("AccessList setShareholders", await nonceManager.submit("AccessList setShareholders", (nonce) =>
+    accessList.setShareholders(wallets, shares, labels, beneficialOwners, custodians, { gasLimit: 5_500_000, nonce })
+  ));
 
-  const Token = await ethers.getContractFactory("CompanyToken");
-  const token = await Token.deploy(event.tokenName, event.tokenSymbol, await accessList.getAddress(), deployer.address, { gasLimit: 5_500_000 });
+  const Token = await ethers.getContractFactory("CompanyToken", deployer);
+  const token = await nonceManager.submit("CompanyToken deployment", (nonce) =>
+    Token.deploy(event.tokenName, event.tokenSymbol, accessListAddress, deployerAddress, { gasLimit: 5_500_000, nonce })
+  );
   await token.waitForDeployment();
   const tokenReceipt = await waitReceipt(token);
+  const tokenAddress = await token.getAddress();
 
-  const mintReceipt = await (await token.massMintEntitlements({ gasLimit: 5_500_000 })).wait();
+  const mintReceipt = await waitTx("CompanyToken massMintEntitlements", await nonceManager.submit("CompanyToken massMintEntitlements", (nonce) =>
+    token.massMintEntitlements({ gasLimit: 5_500_000, nonce })
+  ));
 
-  const Voting = await ethers.getContractFactory("ProxyVoting");
-  const voting = await Voting.deploy(
-    await accessList.getAddress(),
-    await token.getAddress(),
-    event.issuerName,
-    event.eventTitle,
-    event.eventCode,
-    event.votingStartTimestamp,
-    event.votingEndTimestamp,
-    event.quorumBps,
-    deployer.address,
-    { gasLimit: 9_000_000 }
+  const Voting = await ethers.getContractFactory("ProxyVoting", deployer);
+  const voting = await nonceManager.submit("ProxyVoting deployment", (nonce) =>
+    Voting.deploy(
+      accessListAddress,
+      tokenAddress,
+      event.issuerName,
+      event.eventTitle,
+      event.eventCode,
+      event.votingStartTimestamp,
+      event.votingEndTimestamp,
+      event.quorumBps,
+      deployerAddress,
+      { gasLimit: 9_000_000, nonce }
+    )
   );
   await voting.waitForDeployment();
   const votingReceipt = await waitReceipt(voting);
+  const votingAddress = await voting.getAddress();
 
-  for (const proposal of event.proposals) {
-    await (await voting.addProposal(proposal.question, proposal.options, { gasLimit: 3_000_000 })).wait();
+  for (const [index, proposal] of event.proposals.entries()) {
+    await waitTx(`ProxyVoting addProposal ${index + 1}`, await nonceManager.submit(`ProxyVoting addProposal ${index + 1}`, (nonce) =>
+      voting.addProposal(proposal.question, proposal.options, { gasLimit: 3_000_000, nonce })
+    ));
   }
 
   const network = await ethers.provider.getNetwork();
-  const accessListAddress = await accessList.getAddress();
-  const tokenAddress = await token.getAddress();
-  const votingAddress = await voting.getAddress();
   const eventId = `${safeIdPart(event.eventCode)}-${votingAddress.slice(2, 10).toLowerCase()}`;
 
   const verification = {
-    accessList: await verifyContract("AccessList", accessListAddress, [deployer.address]),
-    token: await verifyContract("CompanyToken", tokenAddress, [event.tokenName, event.tokenSymbol, accessListAddress, deployer.address]),
+    accessList: await verifyContract("AccessList", accessListAddress, [deployerAddress]),
+    token: await verifyContract("CompanyToken", tokenAddress, [event.tokenName, event.tokenSymbol, accessListAddress, deployerAddress]),
     voting: await verifyContract("ProxyVoting", votingAddress, [
       accessListAddress,
       tokenAddress,
@@ -164,7 +205,7 @@ async function main() {
       event.votingStartTimestamp,
       event.votingEndTimestamp,
       event.quorumBps,
-      deployer.address
+      deployerAddress
     ])
   };
 
@@ -172,7 +213,7 @@ async function main() {
     id: eventId,
     deployed: true,
     deployedAt: new Date().toISOString(),
-    deployer: deployer.address,
+    deployer: deployerAddress,
     network: { ...getNetworkProfile(), chainId: Number(network.chainId) },
     contracts: {
       accessList: accessListAddress,

@@ -37,6 +37,7 @@ const wallet = new ethers.Wallet(relayerKey, provider);
 const deployNetworkName = resolveDeployNetwork();
 let registryDeploymentCache = null;
 let txQueue = Promise.resolve();
+let relayerNonceFloor = 0;
 let deploying = false;
 let checkpointRunning = false;
 
@@ -287,17 +288,20 @@ async function loadDeploymentFromRegistry() {
 async function persistDeploymentToRegistry(deployment) {
   const registry = registryContract();
   if (!registry) return null;
-  const tx = await registry.saveDeployment(
-    deployment.network?.chainId || network.chainId,
-    deployment.deployer || wallet.address,
-    deployment.contracts.accessList,
-    deployment.contracts.zynToken,
-    deployment.contracts.voting,
+  const receipt = await sendTx(
+    registry,
+    "saveDeployment",
+    [
+      deployment.network?.chainId || network.chainId,
+      deployment.deployer || wallet.address,
+      deployment.contracts.accessList,
+      deployment.contracts.zynToken,
+      deployment.contracts.voting
+    ],
     { gasLimit: 600_000 }
   );
-  const receipt = await tx.wait();
   registryDeploymentCache = { ...deployment, source: "deployment-registry" };
-  return { txHash: receipt.hash, blockNumber: receipt.blockNumber, registry: getRegistryAddress() };
+  return { ...receipt, registry: getRegistryAddress() };
 }
 
 async function persistDeployment(deployment) {
@@ -338,6 +342,31 @@ function cleanEnv(input) {
 function formatError(error) {
   const message = error?.shortMessage || error?.reason || error?.error?.message || error?.message || String(error);
   return message.replace(/^execution reverted: /i, "").replace(/\s+/g, " ").trim();
+}
+
+function suggestedNonceFromError(error) {
+  const message = formatError(error);
+  const patterns = [
+    /next nonce\s+(\d+)/i,
+    /account has nonce of:\s*(\d+)/i,
+    /account has nonce\s+(\d+)/i,
+    /expected nonce(?: to be)?(?: at least)?\s+(\d+)/i,
+    /nonce too low.*?tx nonce\s+(\d+).*?next nonce\s+(\d+)/i
+  ];
+  for (const pattern of patterns) {
+    const match = message.match(pattern);
+    if (match) {
+      const value = Number(match[2] || match[1]);
+      if (Number.isSafeInteger(value) && value >= 0) return value;
+    }
+  }
+  return null;
+}
+
+async function getRelayerNonce() {
+  const latest = await provider.getTransactionCount(wallet.address, "latest").catch(() => 0);
+  const pending = await provider.getTransactionCount(wallet.address, "pending").catch(() => 0);
+  return Math.max(Number(latest || 0), Number(pending || 0), relayerNonceFloor || 0);
 }
 
 function runCommand(command, env = process.env) {
@@ -503,21 +532,30 @@ async function sendTx(contract, method, args = [], overrides = {}) {
     const txOverrides = { ...overrides, gasLimit };
     delete txOverrides.retryNonce;
 
-    async function submit() {
-      const nonce = await provider.getTransactionCount(wallet.address, "pending");
+    async function submit(nonce) {
       return contract[method](...args, { ...txOverrides, nonce });
     }
 
-    let tx;
-    try {
-      tx = await submit();
-    } catch (error) {
-      if (!/nonce|replacement fee/i.test(formatError(error))) throw error;
-      await sleep(1200);
-      tx = await submit();
+    let lastError;
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      const nonce = await getRelayerNonce();
+      relayerNonceFloor = nonce;
+      try {
+        const tx = await submit(nonce);
+        relayerNonceFloor = Math.max(relayerNonceFloor, nonce + 1);
+        const receipt = await tx.wait();
+        return { txHash: receipt.hash, blockNumber: receipt.blockNumber };
+      } catch (error) {
+        lastError = error;
+        const message = formatError(error);
+        if (!/nonce|replacement fee|already known|underpriced/i.test(message) || attempt === 4) throw error;
+        const suggested = suggestedNonceFromError(error);
+        relayerNonceFloor = Math.max(relayerNonceFloor + 1, suggested || 0);
+        console.warn(`[nonce] ${method} retry ${attempt}/3 after '${message}'. Retrying with nonce floor ${relayerNonceFloor}.`);
+        await sleep(1200);
+      }
     }
-    const receipt = await tx.wait();
-    return { txHash: receipt.hash, blockNumber: receipt.blockNumber };
+    throw lastError || new Error(`${method} failed after nonce retries.`);
   });
 }
 
