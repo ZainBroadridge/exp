@@ -7,7 +7,7 @@ services:
     startCommand: npm run relayer
     envVars:
       - key: NODE_VERSION
-        value: 20
+        value: 20.18.0
       - key: NETWORK_NAME
         value: Polygon Amoy
       - key: CHAIN_ID

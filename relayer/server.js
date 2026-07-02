@@ -1057,9 +1057,14 @@ async function healthHandler(_req, res) {
   }
 }
 
+app.get("/healthz", (_req, res) => {
+  res.json({ ok: true, service: "mini-galaxy-relayer" });
+});
+app.get("/", (_req, res) => {
+  res.json({ ok: true, service: "mini-galaxy-relayer", deepHealth: "/api/health" });
+});
 app.get("/api/health", healthHandler);
 app.get("/health", healthHandler);
-app.get("/", healthHandler);
 
 app.post("/api/auth/login", (req, res) => {
   const role = String(req.body?.role || "");
@@ -1346,23 +1351,50 @@ app.get("/api/export-state", requireRole(["admin", "issuer", "inspector"]), asyn
 });
 
 const port = Number(process.env.PORT || process.env.RELAYER_PORT || 4000);
+const host = process.env.RENDER ? "0.0.0.0" : process.env.HOST || "0.0.0.0";
 
-async function start() {
-  if (process.env.DEPLOYMENT_REGISTRY_ADDRESS) await loadDeploymentFromRegistry();
-  await finalizeDueRecordDates({ swallow: true });
-  const interval = setInterval(() => finalizeDueRecordDates({ swallow: true }).catch((error) => console.warn("Checkpoint indexer error:", formatError(error))), 60_000);
+async function bootPostListenTasks() {
+  try {
+    if (process.env.DEPLOYMENT_REGISTRY_ADDRESS) await loadDeploymentFromRegistry();
+  } catch (error) {
+    console.warn("Deployment registry bootstrap skipped:", formatError(error));
+  }
+
+  try {
+    await finalizeDueRecordDates({ swallow: true });
+  } catch (error) {
+    console.warn("Initial checkpoint indexer skipped:", formatError(error));
+  }
+
+  const interval = setInterval(() => {
+    finalizeDueRecordDates({ swallow: true }).catch((error) => {
+      console.warn("Checkpoint indexer error:", formatError(error));
+    });
+  }, 60_000);
   interval.unref?.();
-  app.listen(port, () => {
-    console.log(`Broadridge proxy voting API running on port ${port}`);
+}
+
+function start() {
+  const server = app.listen(port, host, () => {
+    console.log(`Broadridge proxy voting API running on ${host}:${port}`);
     console.log(`Network: ${network.name} (${network.chainId})`);
     console.log(`Hardhat deploy network: ${deployNetworkName}`);
     console.log(`Relayer wallet: ${wallet.address}`);
     console.log(`Voting events: ${loadDeployments().length}`);
-    if (process.env.DEPLOYMENT_REGISTRY_ADDRESS) console.log(`Deployment registry: ${getRegistryAddress()}`);
+    if (process.env.DEPLOYMENT_REGISTRY_ADDRESS) {
+      try {
+        console.log(`Deployment registry: ${getRegistryAddress()}`);
+      } catch (error) {
+        console.warn("Invalid DEPLOYMENT_REGISTRY_ADDRESS:", formatError(error));
+      }
+    }
+    bootPostListenTasks().catch((error) => console.warn("Post-start bootstrap error:", formatError(error)));
+  });
+
+  server.on("error", (error) => {
+    console.error("API failed to listen:", formatError(error));
+    process.exit(1);
   });
 }
 
-start().catch((error) => {
-  console.error("API failed to start:", formatError(error));
-  process.exit(1);
-});
+start();
