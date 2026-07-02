@@ -36,6 +36,7 @@ if (!relayerKey) {
 const wallet = new ethers.Wallet(relayerKey, provider);
 const deployNetworkName = resolveDeployNetwork();
 let registryDeploymentCache = null;
+let warnedInvalidRegistryAddress = false;
 let txQueue = Promise.resolve();
 let relayerNonceFloor = 0;
 let deploying = false;
@@ -242,9 +243,17 @@ function selectDeployment(eventId = null) {
 }
 
 function getRegistryAddress() {
-  const value = process.env.DEPLOYMENT_REGISTRY_ADDRESS;
+  const value = String(process.env.DEPLOYMENT_REGISTRY_ADDRESS || "").trim();
   if (!value) return null;
-  return ethers.getAddress(value);
+  try {
+    return ethers.getAddress(value);
+  } catch (error) {
+    if (!warnedInvalidRegistryAddress) {
+      warnedInvalidRegistryAddress = true;
+      console.warn("Ignoring invalid DEPLOYMENT_REGISTRY_ADDRESS:", formatError(error));
+    }
+    return null;
+  }
 }
 
 function registryContract() {
@@ -342,6 +351,38 @@ function cleanEnv(input) {
 function formatError(error) {
   const message = error?.shortMessage || error?.reason || error?.error?.message || error?.message || String(error);
   return message.replace(/^execution reverted: /i, "").replace(/\s+/g, " ").trim();
+}
+
+function isTransientRpcError(error) {
+  const message = formatError(error);
+  return /server response 5\d\d|internal server error|bad gateway|gateway timeout|timeout|etimedout|econnreset|econnrefused|eai_again|rate limit|too many requests|\b429\b|missing response|bad response|could not coalesce|network_error|server_error|bad_data/i.test(message);
+}
+
+async function withRpcRetry(label, work, options = {}) {
+  const attempts = Math.max(1, Number(options.attempts || process.env.RPC_READ_RETRIES || 4));
+  const baseDelayMs = Math.max(100, Number(options.baseDelayMs || process.env.RPC_READ_RETRY_DELAY_MS || 750));
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await work();
+    } catch (error) {
+      lastError = error;
+      const message = formatError(error);
+      if (!isTransientRpcError(error) || attempt === attempts) throw error;
+      console.warn(`[rpc] ${label} failed (${attempt}/${attempts}) with '${message}'. Retrying.`);
+      await sleep(baseDelayMs * attempt);
+    }
+  }
+  throw lastError || new Error(`${label} failed.`);
+}
+
+async function latestBlockNumberSafe() {
+  try {
+    return await withRpcRetry("latest block number", () => provider.getBlockNumber());
+  } catch (error) {
+    console.warn("Latest block read skipped:", formatError(error));
+    return null;
+  }
 }
 
 function suggestedNonceFromError(error) {
@@ -560,7 +601,9 @@ async function sendTx(contract, method, args = [], overrides = {}) {
 }
 
 async function codeExists(value) {
-  return Boolean(value && ethers.isAddress(value) && (await provider.getCode(value)) !== "0x");
+  if (!value || !ethers.isAddress(value)) return false;
+  const code = await withRpcRetry(`getCode ${value}`, () => provider.getCode(value));
+  return code !== "0x";
 }
 
 async function validateDeployment(deployment) {
@@ -573,14 +616,29 @@ async function validateDeployment(deployment) {
 
 async function getContracts(strict = true, eventId = null) {
   let deployment = selectDeployment(eventId);
-  let validation = await validateDeployment(deployment);
-  if (!validation.ok && process.env.DEPLOYMENT_REGISTRY_ADDRESS && !eventId) {
+  let validation;
+  try {
+    validation = await validateDeployment(deployment);
+  } catch (error) {
+    const reason = `Unable to read deployed event contracts from RPC: ${formatError(error)}`;
+    if (strict) throw new Error(reason);
+    return { deployed: false, reason, deployment, transientRpcError: isTransientRpcError(error) };
+  }
+
+  if (!validation.ok && getRegistryAddress() && !eventId) {
     const registryDeployment = await loadDeploymentFromRegistry();
     if (registryDeployment) {
       deployment = registryDeployment;
-      validation = await validateDeployment(deployment);
+      try {
+        validation = await validateDeployment(deployment);
+      } catch (error) {
+        const reason = `Unable to read registry deployment from RPC: ${formatError(error)}`;
+        if (strict) throw new Error(reason);
+        return { deployed: false, reason, deployment, transientRpcError: isTransientRpcError(error) };
+      }
     }
   }
+
   if (!validation.ok) {
     if (strict) throw new Error(validation.reason);
     return { deployed: false, reason: validation.reason, deployment };
@@ -621,11 +679,52 @@ function eventExplorer(deployment) {
   };
 }
 
+function isWalletInCachedRegister(deployment, voter) {
+  if (!voter) return false;
+  const normalized = String(voter).toLowerCase();
+  return (deployment.event?.shareholderRegister || []).some((row) => {
+    try {
+      return ethers.getAddress(row.wallet).toLowerCase() === normalized;
+    } catch (_error) {
+      return String(row.wallet || "").toLowerCase() === normalized;
+    }
+  });
+}
+
+function cachedEventSummary(deployment, voter = null, error = null) {
+  const event = deployment.event || {};
+  const start = Number(event.votingStartTimestamp || 0);
+  const end = Number(event.votingEndTimestamp || 0);
+  const scheduled = voter ? isWalletInCachedRegister(deployment, voter) : false;
+  return {
+    id: deployment.id,
+    deployedAt: deployment.deployedAt,
+    issuerName: event.issuerName || "",
+    eventTitle: event.eventTitle || "Voting event",
+    eventCode: event.eventCode || deployment.id,
+    tokenName: event.tokenName || "",
+    tokenSymbol: event.tokenSymbol || "",
+    recordDateTimestamp: Number(event.recordDateTimestamp || start || 0),
+    votingStartTimestamp: start,
+    votingEndTimestamp: end,
+    recordDateSnapshotCreated: Boolean(deployment.checkpoint),
+    recordDateSnapshotTimestamp: Number(deployment.checkpoint?.recordDateTimestamp || 0),
+    recordDateSnapshotBlock: Number(deployment.checkpoint?.recordDateBlock || 0),
+    resultsAvailable: Boolean(end && now() >= end),
+    scheduled,
+    status: voter ? (scheduled ? "scheduled" : "not-scheduled") : "cached",
+    contracts: deployment.contracts,
+    chainStatus: "read-error",
+    chainError: error ? formatError(error) : null,
+    ...eventExplorer(deployment)
+  };
+}
+
 async function eventSummary(deployment, voter = null) {
-  const contracts = await getContracts(false, deployment.id);
-  if (!contracts.deployed) return null;
+  const contracts = await withRpcRetry(`load contracts for event ${deployment.id}`, () => getContracts(false, deployment.id));
+  if (!contracts.deployed) return cachedEventSummary(deployment, voter, new Error(contracts.reason || "Event contracts are not readable."));
   const { access, token, voting } = contracts;
-  const [tokenName, tokenSymbol, snapshotCreated, snapshotTimestamp, snapshotBlock, start, end, issuerName, eventTitle, eventCode] = await Promise.all([
+  const [tokenName, tokenSymbol, snapshotCreated, snapshotTimestamp, snapshotBlock, start, end, issuerName, eventTitle, eventCode] = await withRpcRetry(`load metadata for event ${deployment.id}`, () => Promise.all([
     token.name(),
     token.symbol(),
     token.recordDateSnapshotCreated(),
@@ -636,11 +735,11 @@ async function eventSummary(deployment, voter = null) {
     voting.issuerName(),
     voting.eventTitle(),
     voting.eventCode()
-  ]);
+  ]));
   let scheduled = false;
   let status = "view-only";
   if (voter) {
-    const record = await access.getShareholderRecord(voter);
+    const record = await withRpcRetry(`load scheduled wallet status for ${deployment.id}`, () => access.getShareholderRecord(voter));
     scheduled = Boolean(record.whitelisted && !record.blacklisted);
     status = record.blacklisted ? "blocked" : scheduled ? "scheduled" : "not-scheduled";
   }
@@ -676,7 +775,9 @@ async function getEventSummaries(voter = null, onlyScheduled = false) {
       if (onlyScheduled && !summary.scheduled) continue;
       out.push(summary);
     } catch (error) {
-      console.warn(`Skipping event ${deployment.id}:`, formatError(error));
+      console.warn(`Using cached summary for event ${deployment.id}:`, formatError(error));
+      const fallback = cachedEventSummary(deployment, normalizedVoter, error);
+      if (!onlyScheduled || fallback.scheduled) out.push(fallback);
     }
   }
   return out.sort((a, b) => Number(a.votingStartTimestamp) - Number(b.votingStartTimestamp));
@@ -811,7 +912,7 @@ async function getConfig(eventId = null) {
       deployed: false,
       reason: contracts.reason,
       network,
-      latestBlock: { number: await provider.getBlockNumber() },
+      latestBlock: { number: await latestBlockNumberSafe() },
       activeEventId: null,
       events,
       contracts: {},

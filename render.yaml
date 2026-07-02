@@ -20,6 +20,10 @@ services:
         value: https://polygon-amoy.drpc.org
       - key: POLYGON_AMOY_RPC_URL
         value: https://polygon-amoy.drpc.org
+      - key: RPC_READ_RETRIES
+        value: 5
+      - key: RPC_READ_RETRY_DELAY_MS
+        value: 1000
       - key: HARDHAT_DEPLOY_NETWORK
         value: polygonAmoy
       - key: DEPLOYER_PRIVATE_KEY
