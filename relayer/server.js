@@ -27,7 +27,11 @@ const REGISTRY_ART = path.join(ROOT, "artifacts", "contracts", "DeploymentRegist
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const network = getNetworkProfile();
-const provider = new ethers.JsonRpcProvider(network.rpcUrl);
+const rpcBatchMaxCount = Math.max(1, Number(process.env.RPC_BATCH_MAX_COUNT || 1));
+const provider = new ethers.JsonRpcProvider(network.rpcUrl, undefined, {
+  batchMaxCount: rpcBatchMaxCount,
+  batchStallTime: 0
+});
 const relayerKey = process.env.RELAYER_PRIVATE_KEY;
 if (!relayerKey) {
   console.error("RELAYER_PRIVATE_KEY missing. Configure Render/Vercel env vars or copy .env.example to .env.");
@@ -944,7 +948,7 @@ async function getConfig(eventId = null) {
     issuerName,
     eventTitle,
     eventCode
-  ] = await Promise.all([
+  ] = await withRpcRetry(`load active event config ${deployment.id}`, () => Promise.all([
     provider.getBlockNumber(),
     token.name(),
     token.symbol(),
@@ -962,6 +966,10 @@ async function getConfig(eventId = null) {
     voting.issuerName(),
     voting.eventTitle(),
     voting.eventCode()
+  ]));
+  const [shareholderRegister, proposals] = await Promise.all([
+    withRpcRetry(`load shareholder register ${deployment.id}`, () => getRegisterRows(access, token, voting)),
+    withRpcRetry(`load proposals ${deployment.id}`, () => getProposals(voting, false))
   ]);
   const resultsAvailable = now() >= Number(end);
   return {
@@ -1000,8 +1008,8 @@ async function getConfig(eventId = null) {
       quorumBps: Number(quorumBps),
       quorumAchieved
     },
-    shareholderRegister: await getRegisterRows(access, token, voting),
-    proposals: await getProposals(voting, false)
+    shareholderRegister,
+    proposals
   };
 }
 
@@ -1517,6 +1525,7 @@ function start() {
   const server = app.listen(port, host, () => {
     console.log(`Broadridge proxy voting API running on ${host}:${port}`);
     console.log(`Network: ${network.name} (${network.chainId})`);
+    console.log(`RPC batching: max ${rpcBatchMaxCount}`);
     console.log(`Hardhat deploy network: ${deployNetworkName}`);
     console.log(`Relayer wallet: ${wallet.address}`);
     console.log(`Voting events: ${loadDeployments().length}`);

@@ -24,6 +24,8 @@ services:
         value: 5
       - key: RPC_READ_RETRY_DELAY_MS
         value: 1000
+      - key: RPC_BATCH_MAX_COUNT
+        value: 1
       - key: HARDHAT_DEPLOY_NETWORK
         value: polygonAmoy
       - key: DEPLOYER_PRIVATE_KEY
